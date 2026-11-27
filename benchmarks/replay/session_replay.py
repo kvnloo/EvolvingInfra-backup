@@ -31,6 +31,7 @@ class Branch:
 
     trace_id: str
     identity: RequestIdentity | None = None
+    placement_attempted: bool = False
     complete: bool = False
     failed: bool = False
 
@@ -47,6 +48,11 @@ class IdentityScheduler(Scheduler):
         identity = identity or _request.get()
         if identity is None or identity.engine_rid != prepared.get("request_id"):
             raise ValueError("Prepared replay lost its trajectory identity")
+        # Before /prepare returns the router cannot have registered this turn.
+        # Once placement may start, an uncertain reply still requires END.
+        state = _branch.get()
+        if state is not None:
+            state.placement_attempted = True
         return super().stream_prepared(tokenizer_endpoint, prepared, identity=identity)
 
 
@@ -232,7 +238,7 @@ def install(client_type, writer_type, config, *, retention_enabled, record, end_
             ends.emit("BRANCH_TERMINAL", trace_id=state.trace_id, outcome=outcome,
                       agent_id=identity.agent_id if identity else None,
                       subagent_id=identity.subagent_id if identity else None)
-            if outcome in end_outcomes and identity is not None:
+            if outcome in end_outcomes and identity is not None and state.placement_attempted:
                 ends.completed(identity)
 
     async def run(client, *args, **kwargs):
