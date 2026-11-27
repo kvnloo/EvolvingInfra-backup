@@ -86,6 +86,16 @@ def test_flags_override_the_config_file_which_overrides_the_defaults(tmp_path):
     assert parse(["--prefill-shape-prior", "glm52-gb300-tp4"]).prefill_shape_prior == "glm52-gb300-tp4"
 
 
+def test_prefill_preference_config_and_limits(tmp_path):
+    config = tmp_path / "planner.json"
+    config.write_text(json.dumps(dict(DEPLOYMENT, prefill_preference_tolerance=.05)))
+    assert parse(["--config", str(config)]).check().prefill_preference_tolerance == .05
+    assert parse(["--config", str(config), "--prefill-preference-tolerance", "0"]).check().prefill_preference_tolerance == 0
+    for invalid in (-.1, 1., float("nan")):
+        with pytest.raises(ValueError, match="prefill-preference-tolerance"):
+            PlannerArgs(**DEPLOYMENT, prefill_preference_tolerance=invalid).check()
+
+
 def test_config_file_rejects_renamed_removed_and_unknown_keys(tmp_path):
     path = tmp_path / "planner.json"
     for given, match in ((dict(DEPLOYMENT, perod_s=300), "unknown keys.*perod_s"),

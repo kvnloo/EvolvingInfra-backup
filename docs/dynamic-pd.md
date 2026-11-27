@@ -142,6 +142,7 @@ python -m evolving_infra.planner control --config planner.json --decision-period
 | `--slice-secs` | 60 | Slice length: decisions compare the splits slice by slice, the cold start compares consecutive slices, and the prefill model is fitted and the prefill workers re-measured on windows of this length. |
 | `--switch-standard-errors` | 2 | A split is chosen only when its mean gain per slice exceeds this many standard errors. |
 | `--min-relative-gain` | 0.02 | Minimum mean predicted request-rate gain divided by the current rate. A switch must also clear the standard-error threshold. |
+| `--prefill-preference-tolerance` | 0 | When positive, choose the most prefill workers among the current split and qualifying alternatives whose mean rate reaches `(1 - tolerance) × best mean rate`. Use 0.05 for a 5% tolerance. |
 | `--cache-placement-trace` | unset | Path to the router placement JSONL. The planner matches reservations to terminal request records on the selected prefill worker. It estimates candidate cache use from the same physical pool and comparable prompt lengths and populations. |
 | `--shrink-recovery-window-secs` | 60 | Compare this many seconds before and after a prefill shrink on every router poll. Zero disables early recovery. |
 | `--shrink-recovery-uncached-multiplier` | 1.5 | Restore the preceding role map if uncached tokens per completion reach this multiple of the pre-shrink level, completed requests/s fall, and mean prefill-pending population exceeds mean prefill-completed population. |

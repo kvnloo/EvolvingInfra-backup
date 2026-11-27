@@ -128,9 +128,12 @@ $$g_i = \Theta(\mathcal{P}', \mathcal{D}'; \bar{w}_i, \bar{q}_i) - \Theta(\mathc
 A candidate qualifies when its mean gain exceeds two standard errors,
 $\bar{g} > 2\sigma_g/\sqrt{m}$ (`--switch-standard-errors`), so a burst that lasts a minute or
 two can fail this test. Its gain must also reach 2% of the mean current request rate
-(`--min-relative-gain`). The planner moves to the qualifying candidate with the largest
-$\bar{g}$ (with equal gains, the one that changes fewer workers) in one compare-and-set update
-of the router's roles. It never retries an update whose answer is lost.
+(`--min-relative-gain`). The planner normally selects the largest qualifying mean gain and prefers
+fewer changes on ties. With `--prefill-preference-tolerance 0.05`, it ranks the current split and
+the qualifying alternatives by their mean requests per second across the slices. It chooses the
+most prefill workers among splits that reach at least 95% of the highest mean rate.
+A role change uses one compare-and-set update. After a lost reply the planner reads the router's
+assignment before proposing another change.
 
 With `--cache-placement-trace`, the planner pairs each router reservation with the selected prefill
 worker's terminal request record. It attributes the measured input and cached tokens to the physical

@@ -35,7 +35,7 @@ class SplitController:
 
     def __init__(self, fit, node_urls, initial, *, experts, top_k, fit_digest=None, exclusion_s=120.,
                  slice_secs=60., switch_standard_errors=2., observation_gap_max_secs=15.,
-                 min_relative_gain=.02, cache_history=None):
+                 min_relative_gain=.02, cache_history=None, prefill_preference_tolerance=0.):
         self.workers = fit['workers']
         self.urls = dict(node_urls)
         if set(self.workers) != set(self.urls):
@@ -51,6 +51,7 @@ class SplitController:
         self.slice_secs, self.switch_standard_errors = slice_secs, switch_standard_errors
         self.observation_gap_max_secs = observation_gap_max_secs
         self.min_relative_gain, self.cache_history = min_relative_gain, cache_history
+        self.prefill_preference_tolerance = prefill_preference_tolerance
         self.clock = time.monotonic
         self.prediction_excluded_from = None
         self.prediction_resume_at = None
@@ -150,7 +151,7 @@ class SplitController:
         kwargs = dict(experts=self.experts, top_k=self.top_k, onboarding=self.onboarding, cache_history=self.cache_history)
         decision = decide(self.workers, roles, work, **kwargs, minutes=minutes,
             decode_population=population['potential'], required_standard_errors=self.switch_standard_errors,
-            min_relative_gain=self.min_relative_gain)
+            min_relative_gain=self.min_relative_gain, prefill_preference_tolerance=self.prefill_preference_tolerance)
         for candidate in decision['candidates']:
             if 'estimate' in candidate:
                 candidate['saturated_estimate'] = capacities(

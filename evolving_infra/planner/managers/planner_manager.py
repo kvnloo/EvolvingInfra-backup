@@ -336,7 +336,8 @@ class PlannerManager:
                                          exclusion_s=args.post_switch_exclusion_secs, slice_secs=args.slice_secs,
                                          switch_standard_errors=args.switch_standard_errors,
                                          observation_gap_max_secs=args.observation_gap_max_secs,
-                                         min_relative_gain=args.min_relative_gain, cache_history=self.cache_history)
+                                         min_relative_gain=args.min_relative_gain, cache_history=self.cache_history,
+                                         prefill_preference_tolerance=args.prefill_preference_tolerance)
             self.journal(dict(event="warmup_fit_completed", learning_s=self.learning,
                               fit_failures=fitted["fit_failures"],
                               origins={n: {r: v[r]["origin"] for r in ("prefill", "decode")}
