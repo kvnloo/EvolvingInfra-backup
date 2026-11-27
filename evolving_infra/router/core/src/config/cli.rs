@@ -744,6 +744,11 @@ pub struct Cli {
     /// others drawn uniformly).
     #[arg(long)]
     pub pd_late_decode_candidates: Option<String>,
+    /// In symmetric choose mode send the decode body only to the worker the
+    /// prefill owner confirms. If no confirmation arrives in this many ms,
+    /// send to eligible candidates so the owner's fallback can still run.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    pub symmetric_pd_defer_decode_body_ms: Option<u64>,
     /// `/v1/completions` decode legs carry a token-id prompt as
     /// `prompt_ids_b64` (base64 of little-endian int32 ids) + `prompt_len`
     /// instead of the JSON `prompt` array (not with echo, n > 1,
@@ -804,6 +809,11 @@ impl Cli {
     ) -> Result<crate::config::LateDecodeConfig> {
         use crate::config::{LateDecodeConfig, LateDecodeMode, LateDecodeRule};
         let mode = self.pd_late_decode.unwrap_or_default();
+        if self.symmetric_pd_defer_decode_body_ms.is_some()
+            && (self.policy != PolicyKind::SymmetricPd || mode != LateDecodeMode::Choose)
+        {
+            return Err(anyhow!("--symmetric-pd-defer-decode-body-ms requires --policy symmetric_pd and --pd-late-decode choose"));
+        }
         let packed_prompt = self.pd_late_decode_packed_prompt;
         if self.pd_late_decode_local.as_deref() == Some("on") {
             return Err(anyhow!(
@@ -920,6 +930,7 @@ impl Cli {
             mode,
             rule: Some(rule),
             candidates,
+            defer_body_ms: self.symmetric_pd_defer_decode_body_ms,
             packed_prompt,
             fit_capacity_tokens: self.pd_late_decode_fit_capacity_tokens,
             fit_native: self.pd_late_decode_fit_native,
@@ -1769,6 +1780,7 @@ impl Cli {
             || self.symmetric_pd_decision_replay.is_some()
             || self.symmetric_pd_decision_replay_header.is_some()
             || self.symmetric_pd_import_cache_policy.is_some()
+            || self.symmetric_pd_defer_decode_body_ms.is_some()
             || self.symmetric_pd_decode_host_return
             || self.symmetric_pd_decode_host_return_timeout_ms.is_some()
             || self.symmetric_pd_decode_host_return_max_tokens.is_some()
@@ -3063,6 +3075,22 @@ mod tests {
         assert!(on.proxy.late_decode.choose());
         assert!(on.proxy.late_decode.fit_native);
         assert!(on.model.symmetric_pd.is_some());
+        assert_eq!(on.proxy.late_decode.defer_body_ms, None);
+        args.extend(["--symmetric-pd-defer-decode-body-ms", "10000"]);
+        assert_eq!(
+            into_config_owned(with_model(&args))
+                .unwrap()
+                .proxy
+                .late_decode
+                .defer_body_ms,
+            Some(10_000)
+        );
+        let mut off = base.to_vec();
+        off.extend(["--symmetric-pd-defer-decode-body-ms", "10000"]);
+        assert!(into_config_owned(with_model(&off))
+            .unwrap_err()
+            .to_string()
+            .contains("requires --policy symmetric_pd"));
         // fit_req charges on the token ledger.
         assert!(on.model.pd_decode_tokens.is_some());
 
@@ -3230,6 +3258,7 @@ mod tests {
                 candidates: None,
                 packed_prompt: false,
                 fit_capacity_tokens: Some(1_900_000),
+                defer_body_ms: None,
                 fit_native: false,
                 native_state_poll: false,
                 fit_state_max_age_ms: 1000,

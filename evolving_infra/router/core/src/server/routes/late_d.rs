@@ -551,7 +551,9 @@ pub(crate) async fn dispatch(
             worker: prefill.url.clone(),
         });
     }
-    let sendable: Vec<bool> = candidates.iter().map(|w| w.breaker.allow()).collect();
+    // Inspect the candidates now, claim a half-open probe only for an HTTP
+    // request that will actually leave the router.
+    let sendable: Vec<bool> = candidates.iter().map(|w| w.breaker.would_allow()).collect();
     if !sendable.iter().any(|&ok| ok) {
         late_bind::settle_unused_probe(&prefill.breaker);
         if let Some(ledger) = &ledger {
@@ -575,6 +577,12 @@ pub(crate) async fn dispatch(
         session,
     );
     let entry = Arc::clone(entry_guard.entry());
+    for (idx, ok) in sendable.iter().enumerate() {
+        if !ok {
+            late.mark_dead(&entry, idx);
+            late_bind::inc(&stats.legs_not_sent);
+        }
+    }
 
     // P-leg: detached, as in the plain PD dispatch.
     let headers = Arc::new(headers);
@@ -700,35 +708,38 @@ pub(crate) async fn dispatch(
         });
     }
 
-    // D-legs: one per candidate, at once.
-    let mut legs = FuturesUnordered::new();
-    for (idx, worker) in candidates.iter().enumerate() {
-        if !sendable[idx] {
-            late.mark_dead(&entry, idx);
-            late_bind::inc(&stats.legs_not_sent);
-            tracing::warn!(
-                target: LOG_TARGET,
-                rid = %rid_log,
-                bootstrap_room = room,
-                decode_url = %worker.url,
-                cand_idx = idx,
-                "late_d: decode candidate not sent (circuit breaker open)",
-            );
-            continue;
+    // Symmetric owners already know every candidate from kv_export. Wait
+    // for their final while still handling stale requests and P failures.
+    // A single candidate is known at arrival. The eager path also recovers
+    // when the final is lost: the existing ADMIT/RELEASE controls match the
+    // arriving bodies on their reader, including controls that arrived first.
+    let defer_ms = late.config().defer_body_ms.filter(|_| candidates.len() > 1);
+    let dispatch_to = async {
+        match defer_ms {
+            Some(ms) => tokio::time::timeout(Duration::from_millis(ms), entry.wait_admitted())
+                .await
+                .ok(),
+            None => None,
         }
+    };
+    tokio::pin!(dispatch_to);
+    let mut dispatch_pending = true;
+    let mut legs = FuturesUnordered::new();
+    let make_leg = |idx: usize| {
+        let worker = &candidates[idx];
         let proxy = Arc::clone(&ctx.proxy);
         let headers = Arc::clone(&headers);
         let url = worker.url.clone();
         let body = bodies.leg(idx);
         let probe = ProbeClaim::new(&worker.breaker);
-        legs.push(async move {
+        async move {
             let result = proxy
                 .send_late_leg(&url, path, &headers, body, streaming)
                 .await;
             (idx, result, probe)
-        });
-    }
-    let mut open = legs.len();
+        }
+    };
+    let mut open = 0;
 
     let mut p_answer: Option<PrefillOutcome> = None;
     let mut last_failure: Option<Result<Response<Body>, ApiError>> = None;
@@ -754,6 +765,31 @@ pub(crate) async fn dispatch(
             _ = stale.cancelled() => {
                 return Err(ApiError::StaleRequestExpired { model });
             }
+            admitted = &mut dispatch_to, if dispatch_pending => {
+                dispatch_pending = false;
+                for (idx, worker) in candidates.iter().enumerate() {
+                    if !sendable[idx] || admitted.is_some_and(|selected| selected != idx) {
+                        continue;
+                    }
+                    if !worker.breaker.allow() {
+                        late.mark_dead(&entry, idx);
+                        late_bind::inc(&stats.legs_not_sent);
+                        continue;
+                    }
+                    legs.push(make_leg(idx));
+                }
+                open = legs.len();
+                if defer_ms.is_some() {
+                    tracing::info!(target: LOG_TARGET, rid = %rid_log, room,
+                        candidates = candidates.len(), sent = open, ?admitted,
+                        "late_d deferred decode bodies");
+                }
+                if open == 0 {
+                    let detail = "no available decode worker for dispatch".to_owned();
+                    no_winner(detail.clone());
+                    return Err(ApiError::LateDNoWinner { detail });
+                }
+            }
             outcome = &mut p_rx, if p_answer.is_none() => {
                 let outcome = outcome.unwrap_or_else(|_| PrefillOutcome {
                     error: Some("the prefill task ended without an outcome".to_string()),
@@ -774,7 +810,7 @@ pub(crate) async fn dispatch(
                     );
                     return Err(ApiError::PrefillFailed { status, detail });
                 }
-                if open == 0 {
+                if open == 0 && !dispatch_pending {
                     // R6: every D-leg was released and P answered.
                     let detail = format!("all {released} decode candidates released");
                     no_winner(detail.clone());

@@ -110,6 +110,13 @@ arrived, which can be minutes earlier under load.
 Late D needs `--disaggregation-late-d choose` on the engines and `SGLANG_DECODE_SELECTION_METRICS=1`
 for the free-memory reports.
 
+For proxied requests, `--symmetric-pd-defer-decode-body-ms N` lets the router keep the decode
+body while P chooses. P gets the candidate addresses at arrival. Its final message names the
+reader that actually received admission, including a timeout fallback. The router sends the
+body to that reader. A single candidate gets the body immediately. If the final is missing at
+N ms the router sends the body to the eligible candidates. The owner's existing ADMIT and
+RELEASE messages match these bodies even when the control reaches the reader first.
+
 ## Request paths
 
 - **Prepared path** (the benchmarks). The client sends the request to a frontend, which

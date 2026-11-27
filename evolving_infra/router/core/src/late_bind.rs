@@ -733,6 +733,7 @@ pub struct LateEntry {
     /// Candidates whose leg ended with an error (bit i = cand_idx i).
     dead: AtomicU64,
     state: Mutex<EntryState>,
+    admission_ready: tokio::sync::Notify,
     /// Session KV retention of this request ([`LateBind::register_with`]).
     session: Option<Arc<dyn LateSessionHook>>,
 }
@@ -778,6 +779,18 @@ impl LateEntry {
     /// The candidate P reported admitted, if a `final` came.
     pub fn admitted(&self) -> Option<usize> {
         self.state.lock().admitted
+    }
+
+    /// The symmetric owner may commit its timeout fallback before our
+    /// decision reaches it. Only its final identifies the admitted reader.
+    pub async fn wait_admitted(&self) -> usize {
+        loop {
+            let ready = self.admission_ready.notified();
+            if let Some(index) = self.admitted() {
+                return index;
+            }
+            ready.await;
+        }
     }
 
     /// The candidate expected to hold the decode: the bound one, else the
@@ -1173,6 +1186,7 @@ impl LateBind {
             created: Instant::now(),
             dead: AtomicU64::new(0),
             state: Mutex::new(EntryState::default()),
+            admission_ready: tokio::sync::Notify::new(),
             session,
         });
         if self.entries.insert(key, Arc::clone(&entry)).is_some() {
@@ -1673,6 +1687,7 @@ impl LateBind {
         if let Some(hook) = entry.session.as_ref().filter(|_| mismatch) {
             hook.candidate(&entry.candidates[admitted].url);
         }
+        entry.admission_ready.notify_one();
         tracing::info!(
             target: LOG_TARGET,
             rid = entry.rid.as_deref().unwrap_or("-"),

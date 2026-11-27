@@ -331,20 +331,31 @@ async fn engine_completions(e: Engine, body: Value) -> Response {
         let k = late["k"].as_u64().unwrap();
         let default_idx = late["default_idx"].as_u64().unwrap();
         let full = (1u64 << k) - 1;
-        let eligible = e
-            .transfers
-            .wait_for(id, Duration::from_secs(3), |t| {
-                (t.arrived == full).then_some(t.arrived)
-            })
-            .await
-            .unwrap_or_else(|| e.transfers.get(id).arrived);
+        // The symmetric owner gets the candidate endpoints in kv_export at arrival.
+        let deferred_case = body["rid"]
+            .as_str()
+            .is_some_and(|r| r.starts_with("defer-"));
+        let eligible = if deferred_case {
+            full
+        } else {
+            e.transfers
+                .wait_for(id, Duration::from_secs(3), |t| {
+                    (t.arrived == full).then_some(t.arrived)
+                })
+                .await
+                .unwrap_or_else(|| e.transfers.get(id).arrived)
+        };
         let link = e.link.as_ref().expect("an owner with a link");
         let (winner, reason) = match link.ask(id, eligible, default_idx).await {
+            // Simulate the owner expiring its timer concurrently with the reply.
+            _ if body["rid"] == "defer-mismatch" => (default_idx, "timeout"),
             Some(w) if w < 64 && eligible >> w & 1 == 1 => (w, "decided"),
             _ => (default_idx, "timeout"),
         };
         e.transfers.update(id, |t| t.winner = Some(winner));
-        link.final_(id, winner, reason).await;
+        if body["rid"] != "defer-lost-final" {
+            link.final_(id, winner, reason).await;
+        }
         return Json(json!({"ok": true})).into_response();
     }
     if let (Some(import), Some(idx)) = (
@@ -464,6 +475,7 @@ struct Fixture {
 
 struct Opts {
     late: Option<LateDecodeRule>,
+    defer_body_ms: Option<u64>,
     fit_native: bool,
     n_p: usize,
     /// Per decode worker: `(allocated requests, allocatable tokens)`.
@@ -622,6 +634,7 @@ async fn fixture(opts: Opts) -> Fixture {
             rule: Some(rule),
             fit_native: opts.fit_native,
             native_state_poll: opts.fit_native,
+            defer_body_ms: opts.defer_body_ms,
             ..LateDecodeConfig::default()
         },
         None => LateDecodeConfig::default(),
@@ -784,6 +797,7 @@ async fn body_json(res: Response) -> Value {
 fn opts(late: Option<LateDecodeRule>, d_capacity: Vec<Option<(u64, u64)>>) -> Opts {
     Opts {
         late,
+        defer_body_ms: None,
         fit_native: false,
         n_p: 1,
         d_capacity,
@@ -798,6 +812,73 @@ fn opts(late: Option<LateDecodeRule>, d_capacity: Vec<Option<(u64, u64)>>) -> Op
 // ---------------------------------------------------------------------------
 // Late D choose on symmetric workers.
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn deferred_body_goes_only_to_the_reader_the_owner_admitted() {
+    let f = fixture(Opts {
+        defer_body_ms: Some(10_000),
+        ..opts(Some(LateDecodeRule::D1), vec![None; 3])
+    })
+    .await;
+    for rid in ["defer-normal", "defer-mismatch"] {
+        let ids: Vec<u32> = (0..1024).collect();
+        let response = f.post(request(rid, ids.clone()), None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_json(response).await["choices"][0]["text"], "x");
+        let legs = f
+            .seen
+            .of(|b| b["rid"] == rid && b.get("kv_import").is_some());
+        assert_eq!(legs.len(), 1);
+        let (_, body) = &legs[0];
+        let id = body["kv_import"]["transfer_id"].as_u64().unwrap();
+        assert_eq!(
+            body["late_d"]["cand_idx"].as_u64(),
+            f.transfers.get(id).winner
+        );
+        assert_eq!(body["prompt"], json!(ids));
+        let owner = f
+            .seen
+            .of(|b| b["rid"] == rid && b.get("kv_export").is_some());
+        let idx = body["late_d"]["cand_idx"].as_u64().unwrap() as usize;
+        assert_eq!(
+            body["kv_import"]["attempt_id"],
+            owner[0].1["kv_export"]["candidates"][idx]["attempt_id"]
+        );
+        if rid == "defer-mismatch" {
+            assert_eq!(
+                body["late_d"]["cand_idx"],
+                owner[0].1["late_d"]["default_idx"]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn deferred_body_prefill_failure_does_not_dispatch_a_decode() {
+    let f = fixture(Opts {
+        defer_body_ms: Some(10_000),
+        ..opts(Some(LateDecodeRule::D1), vec![None; 3])
+    })
+    .await;
+    let response = f.post(request("p-fail", vec![1, 2]), None).await;
+    assert!(response.status().is_server_error());
+    assert!(f.seen.of(|b| b.get("kv_import").is_some()).is_empty());
+}
+
+#[tokio::test]
+async fn deferred_body_recovers_when_the_owners_final_is_lost() {
+    let f = fixture(Opts {
+        defer_body_ms: Some(60),
+        ..opts(Some(LateDecodeRule::D1), vec![None; 3])
+    })
+    .await;
+    let response = f
+        .post(request("defer-lost-final", vec![1, 2, 3]), None)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await["choices"][0]["text"], "x");
+    assert_eq!(f.seen.of(|b| b.get("kv_import").is_some()).len(), 3);
+}
 
 /// `fit_req` on observed capacity over symmetric decodes: the P-leg names
 /// every decode in `kv_export.candidates`, each D-leg carries its own
