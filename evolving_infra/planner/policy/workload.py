@@ -25,6 +25,7 @@ def workload_delta(previous, current):
     output = positive(delta['output_tokens'] / n, 'observed output length')
     return dict(requests=n, uncached=delta['uncached_tokens']/n,
                 cached=(delta['input_tokens']-delta['uncached_tokens'])/n,
+                image_pairs=delta['image_attention_pairs']/n,
                 pairs=(delta['causal_attention_pairs']+delta['image_attention_pairs'])/n, output=output,
                 vision_matmul_flops=delta['vision_matmul_flops']/n,
                 context=delta['input_tokens']/n+output/2,

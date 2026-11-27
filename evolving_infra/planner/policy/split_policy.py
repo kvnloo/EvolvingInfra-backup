@@ -39,7 +39,7 @@ def _role_maps(workers, roles, work, *, decode_population, **kwargs):
 
 
 def decide(workers, roles, work, *, minutes, experts, top_k, decode_population=None, onboarding=None,
-           required_standard_errors=2.):
+           required_standard_errors=2., min_relative_gain=.02, cache_history=None):
     """Move to the P count whose minute-by-minute gain is consistent and largest.
 
     Every other P count is a candidate, reached from the current roles with the
@@ -48,22 +48,23 @@ def decide(workers, roles, work, *, minutes, experts, top_k, decode_population=N
     `work` and `decode_population` describe the whole interval and are recorded.
     `minutes` holds the same inputs for consecutive slices of that interval.
     Within a slice a candidate and the current roles share one workload, so
-    variation common to both cancels. A candidate is eligible when its mean gain
+    variation common to both cancels. A previously observed alternative pool uses its own cache estimate. A candidate is eligible when its mean gain
     exceeds `required_standard_errors` (--switch-standard-errors) standard errors of that mean (about 95%
     confidence): the margin is measured from each interval, not configured. A
     model bias common to every slice, or a later workload change, is not seen.
-    Equal means prefer fewer changes.
+    A second gate requires min_relative_gain times the current rate. Equal means prefer fewer changes.
 
     Current assignment is always a candidate; same-count permutations and
     data-dependent model selection are deliberately outside this controller.
-    Each worker's capacity term is computed once for the whole interval and once
-    per slice (`capacities` terms), whatever the number of candidates.
+    Worker terms with the same inputs, including candidate prefix length, are reused within each interval
+    or slice (`capacities` terms), whatever the number of candidates.
     """
     if len(workers) < 2:
         raise ValueError('P/D role control requires at least two model nodes')
     if len(minutes) < 2:
         raise ValueError('At least two workload slices are required')
-    kwargs = dict(experts=experts, top_k=top_k, onboarding=onboarding)
+    kwargs = dict(experts=experts, top_k=top_k, onboarding=onboarding, cache_history=cache_history,
+                  current_pool=tuple(sorted(n for n, role in roles.items() if role == 'prefill')))
     interval, by_minute = {}, [{} for _ in minutes]
     options=[dict(changed=[], roles=dict(roles)),
              *_role_maps(workers, roles, work, decode_population=decode_population, terms=interval, **kwargs)]
@@ -73,9 +74,14 @@ def decide(workers, roles, work, *, minutes, experts, top_k, decode_population=N
         try:
             option['estimate']=capacities(workers,option['roles'],work,
                                           decode_population=decode_population,terms=interval,**kwargs)
-            option['minute_rps']=[capacities(workers,option['roles'],m['work'],decode_population=m['decode_population'],
-                                             terms=t,numbers_only=True,**kwargs)['system_rps']
-                                  for m,t in zip(minutes,by_minute)]
+            estimates = [capacities(workers, option['roles'], m['work'], decode_population=m['decode_population'],
+                                    terms=t, numbers_only=True, **kwargs) for m, t in zip(minutes, by_minute)]
+            option['minute_rps'] = [e['system_rps'] for e in estimates]
+            if cache_history is not None:
+                option['minute_prefill_cache'] = [
+                    dict(uncached=e['prefill_uncached'],
+                         history_requests=(e['cache_evidence'] or {}).get('requests', 0))
+                    for e in estimates]
         except ValueError as exc:
             if not option['changed']:
                 raise
@@ -93,13 +99,13 @@ def decide(workers, roles, work, *, minutes, experts, top_k, decode_population=N
         error=stdev(gains)/math.sqrt(len(gains))
         option['minute_gain']=dict(rps=gains, mean_rps=mean, standard_error_rps=error,
             mean_relative=mean/base if base else None,
-            eligible=mean>required_standard_errors*error)
+            eligible=mean>required_standard_errors*error and mean>=min_relative_gain*base)
         if option['minute_gain']['eligible']:
             eligible.append(option)
     best=max(eligible, key=_preference, default=None)
     return dict(action='switch' if best else 'hold', selected=best or current,
                 candidates=options, rule='minute_standard_error',
-                required_standard_errors=required_standard_errors, slices=len(minutes))
+                required_standard_errors=required_standard_errors, min_relative_gain=min_relative_gain, slices=len(minutes))
 
 
 def _preference(option):

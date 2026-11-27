@@ -9,6 +9,7 @@ consumed.
 import math
 from statistics import median
 
+from evolving_infra.planner.policy.cache_history import candidate_work
 from evolving_infra.planner.utils import positive
 
 # Share of a D worker's KV capacity that its running batch may fill.
@@ -74,7 +75,8 @@ def decode_capacity(profile, worker, work, experts, top_k, population_per_d=None
 
 
 def capacities(workers, roles, work, *, experts, top_k, decode_population=None,
-               onboarding=None, terms=None, numbers_only=False):
+               onboarding=None, terms=None, numbers_only=False, cache_history=None, current_pool=None,
+               cache_population=None):
     """P sum assumes balancing; RR D is constrained by the slowest D.
 
     An optional measured decode population bounds average batch size. This is a
@@ -85,23 +87,29 @@ def capacities(workers, roles, work, *, experts, top_k, decode_population=None,
     map only through its role and, for D, the D count. `terms` (a dict) keeps
     the terms across calls with the same workers, work, decode_population,
     experts, top_k and numbers_only, keyed for D by the D count, for P by the
-    identity of its onboarding observation, which must outlive `terms`. With numbers_only the result has no evidence ('workers' is None).
+    candidate cached prefix and identity of its onboarding observation, which must outlive `terms`. With numbers_only the result has no evidence ('workers' is None).
     """
     if set(workers) != set(roles) or set(roles.values()) != {'prefill', 'decode'}:
         raise ValueError('Complete split role map required')
     terms = {} if terms is None else terms
     p_capacity, d_rates, evidence = 0., [], {}
     d_count = sum(r == 'decode' for r in roles.values())
+    pool = tuple(sorted(key for key, role in roles.items() if role == 'prefill'))
+    cache_evidence = None
+    if cache_history is not None and pool != current_pool:
+        cache_evidence = cache_history.estimate(pool, work['cached'] + work['uncached'],
+            decode_population if cache_population is None else cache_population)
+    p_work = candidate_work(work, cache_evidence) if cache_evidence else work
     for key, worker in workers.items():
         role = roles[key]
         restore = (onboarding or {}).get(key) if role == 'prefill' else None
-        term = (key, role, id(restore)) if role == 'prefill' else (key, role, d_count)
+        term = (key, role, id(restore), p_work['cached']) if role == 'prefill' else (key, role, d_count)
         if term not in terms:
             profiles = worker[role]['models']
             if not profiles:
                 raise ValueError('Missing measured model or declared role prior')
             if role == 'prefill':
-                seconds = median([prefill_seconds(model, work, restore) for model in profiles])
+                seconds = median([prefill_seconds(model, p_work, restore) for model in profiles])
                 terms[term] = seconds, None if numbers_only else dict(
                     role=role, seconds=seconds, origin=worker[role]['origin'], onboarding=restore)
             else:
@@ -119,4 +127,4 @@ def capacities(workers, roles, work, *, experts, top_k, decode_population=None,
     d_capacity = d_count*min(d_rates)
     return dict(prefill_rps=p_capacity, decode_rr_rps=d_capacity,
                 system_rps=min(p_capacity,d_capacity), workers=None if numbers_only else evidence,
-                population_bound=decode_population)
+                population_bound=decode_population, cache_evidence=cache_evidence, prefill_uncached=p_work['uncached'])

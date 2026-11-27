@@ -34,7 +34,8 @@ class SplitController:
     compare-and-set update, and keeps the post-switch exclusion and the current P observations."""
 
     def __init__(self, fit, node_urls, initial, *, experts, top_k, fit_digest=None, exclusion_s=120.,
-                 slice_secs=60., switch_standard_errors=2., observation_gap_max_secs=15.):
+                 slice_secs=60., switch_standard_errors=2., observation_gap_max_secs=15.,
+                 min_relative_gain=.02, cache_history=None):
         self.workers = fit['workers']
         self.urls = dict(node_urls)
         if set(self.workers) != set(self.urls):
@@ -49,6 +50,7 @@ class SplitController:
         self.exclusion_s = positive(exclusion_s, 'post-switch exclusion')
         self.slice_secs, self.switch_standard_errors = slice_secs, switch_standard_errors
         self.observation_gap_max_secs = observation_gap_max_secs
+        self.min_relative_gain, self.cache_history = min_relative_gain, cache_history
         self.clock = time.monotonic
         self.prediction_excluded_from = None
         self.prediction_resume_at = None
@@ -145,13 +147,15 @@ class SplitController:
                     decode_population=population_mean(part, max_gap_s=self.observation_gap_max_secs)['potential']))
             except ValueError as error:
                 raise ValueError(f'Workload slice {number}: {error}') from error
-        kwargs = dict(experts=self.experts, top_k=self.top_k, onboarding=self.onboarding)
+        kwargs = dict(experts=self.experts, top_k=self.top_k, onboarding=self.onboarding, cache_history=self.cache_history)
         decision = decide(self.workers, roles, work, **kwargs, minutes=minutes,
-            decode_population=population['potential'], required_standard_errors=self.switch_standard_errors)
+            decode_population=population['potential'], required_standard_errors=self.switch_standard_errors,
+            min_relative_gain=self.min_relative_gain)
         for candidate in decision['candidates']:
             if 'estimate' in candidate:
                 candidate['saturated_estimate'] = capacities(
-                    self.workers, candidate['roles'], work, **kwargs)
+                    self.workers, candidate['roles'], work, cache_population=population['potential'],
+                    current_pool=tuple(sorted(n for n, r in roles.items() if r == 'prefill')), **kwargs)
         decision.update(workload=work, population=population, minutes=minutes,
                         before=self.assignment)
         return decision

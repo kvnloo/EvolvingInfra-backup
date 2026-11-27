@@ -37,7 +37,9 @@ The planner (`python -m evolving_infra.planner control`) runs in three phases:
   restored tokens; decode time from batch size and active experts.
 - **Control** (every 10 minutes by default). It scores every other P count on the recent
   workload, one 60-second slice at a time, and switches only when the predicted gain is larger than two
-  standard errors. After a switch it waits before scoring again, so it measures the new split.
+  standard errors and reaches 2% of the current predicted rate. With a placement trace it uses
+  past cache reuse by the candidate prefill workers. After a prefill shrink an independent
+  check at each router poll can restore the preceding worker assignment.
 
 [How the planner works](../evolving_infra/planner/README.md#how-it-works) gives the models, the fit and the rule,
 with the fit of the models on GB300 and H200.
@@ -139,6 +141,10 @@ python -m evolving_infra.planner control --config planner.json --decision-period
 | `--decision-period-secs` | 600 | Time between two decisions. |
 | `--slice-secs` | 60 | Slice length: decisions compare the splits slice by slice, the cold start compares consecutive slices, and the prefill model is fitted and the prefill workers re-measured on windows of this length. |
 | `--switch-standard-errors` | 2 | A split is chosen only when its mean gain per slice exceeds this many standard errors. |
+| `--min-relative-gain` | 0.02 | Minimum mean predicted request-rate gain divided by the current rate. A switch must also clear the standard-error threshold. |
+| `--cache-placement-trace` | unset | Path to the router placement JSONL. The planner matches reservations to terminal request records on the selected prefill worker. It estimates candidate cache use from the same physical pool and comparable prompt lengths and populations. |
+| `--shrink-recovery-window-secs` | 60 | Compare this many seconds before and after a prefill shrink on every router poll. Zero disables early recovery. |
+| `--shrink-recovery-uncached-multiplier` | 1.5 | Restore the preceding role map if uncached tokens per completion reach this multiple of the pre-shrink level, completed requests/s fall, and mean prefill-pending population exceeds mean prefill-completed population. |
 | `--post-switch-exclusion-secs` | 120 | Samples skipped after a switch has drained, so the next decision measures the new split. |
 | `--transition-hold-max-secs` | 5 | Longest wait of a decision while requests of a worker's old role still run; a drain is always waited for. |
 | `--observation-gap-max-secs` | 15 | A decision is skipped when two router reads within its interval are further apart. |

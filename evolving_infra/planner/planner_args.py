@@ -60,6 +60,10 @@ class PlannerArgs:
         "length.")] = 60.
     switch_standard_errors: A[float, Arg(
         "A split is chosen only when its mean per-slice gain exceeds this many standard errors of that mean.")] = 2.
+    min_relative_gain: A[float, Arg("Minimum predicted gain as a fraction of the current mean request rate.")] = .02
+    cache_placement_trace: A[str, Arg("Router --placement-trace JSONL for matching admissions to actual worker reuse.")] = None
+    shrink_recovery_window_secs: A[float, Arg("Seconds in each pre/post-shrink window; zero disables early recovery.")] = 60.
+    shrink_recovery_uncached_multiplier: A[float, Arg("Minimum ratio of uncached tokens/request for early recovery.")] = 1.5
     post_switch_exclusion_secs: A[float, Arg(
         "Decision samples skipped after a role change has drained, so the next decision measures the new split.")] = 120.
     transition_hold_max_secs: A[float, Arg(
@@ -133,8 +137,11 @@ class PlannerArgs:
                      "restore_scrape_interval_secs", "clock_probe_interval_secs"):
             _number(self, name, positive=True)
         for name in ("post_switch_exclusion_secs", "transition_hold_max_secs", "cold_start_stable_change",
-                     "clock_tolerance_secs"):
+                     "clock_tolerance_secs", "min_relative_gain", "shrink_recovery_window_secs"):
             _number(self, name)
+        _number(self, "shrink_recovery_uncached_multiplier", positive=True)
+        if self.shrink_recovery_uncached_multiplier <= 1:
+            raise ValueError("Shrink recovery needs an increase in uncached tokens/request")
         if self.learning_secs < self.decision_period_secs:
             raise ValueError("Learning must cover a full decision interval")
         if self.decision_period_secs - self.post_switch_exclusion_secs < 2 * self.slice_secs:

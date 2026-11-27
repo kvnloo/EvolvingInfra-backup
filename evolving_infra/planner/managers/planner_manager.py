@@ -6,7 +6,8 @@ From the first completed request the planner waits until the share of input toke
 (``managers.cold_start``). A learning interval (``--learning-secs``, 1800 s) then ends in one fit per worker
 (``perf_model.calibration``); every decision period (``--decision-period-secs``, 600 s) after it, every other P count
 is a candidate, scored slice by slice (``--slice-secs``, 60 s; ``policy.split_policy``), and the planner switches only
-when the mean gain exceeds ``--switch-standard-errors`` (2) standard errors. Decision samples within
+when its mean gain clears both ``--min-relative-gain`` and ``--switch-standard-errors``. A confirmed P shrink is
+checked independently on each router poll (``managers.shrink_recovery``). Decision samples within
 ``--post-switch-exclusion-secs`` (120 s) after a confirmed switch are skipped, and the P workers' restore ratio and
 packing are re-observed before each decision (``perf_model.prefill_observation``). A role change is one Router role
 assignment (``router_client``). No engine is restarted. The planner runs until it is stopped.
@@ -42,13 +43,16 @@ import time
 
 from evolving_infra.planner.engine_client import worker_capacities
 from evolving_infra.planner.managers.cold_start import ColdStart
+from evolving_infra.planner.managers.shrink_recovery import ShrinkRecovery
 from evolving_infra.planner.managers.split_controller import SplitController, node_assignment
 from evolving_infra.planner.managers.transition_guard import (TransitionGuard, adjusted_loads, residual_drains,
                                                               transition_residual)
+from evolving_infra.planner.observability.cache_feedback import CacheTraceReader
 from evolving_infra.planner.observability.clock_sync import Clock
 from evolving_infra.planner.observability.restore_metrics import Telemetry
 from evolving_infra.planner.observability.trace_mirror import Mirror
 from evolving_infra.planner.perf_model.prefill_observation import observe_prefill
+from evolving_infra.planner.policy.cache_history import CacheHistory
 from evolving_infra.planner.router_client import RoleClient, backend_loads, cas_update
 from evolving_infra.planner.utils import save
 
@@ -98,6 +102,14 @@ class PlannerManager:
         self.onboarding_task = self.onboarding_samples = None
         self.guard = TransitionGuard(args.transition_hold_max_secs)
         self.router_down = False
+        self.recovery = ShrinkRecovery(args.shrink_recovery_window_secs, args.shrink_recovery_uncached_multiplier,
+                                       args.observation_gap_max_secs)
+        self.cache_history = self.cache_reader = self.cache_executor = self.cache_task = None
+        self.next_cache_read = 0.
+        if args.cache_placement_trace and not self.scripted:
+            self.cache_history = CacheHistory(self.node_urls, args.observation_gap_max_secs)
+            self.cache_reader = CacheTraceReader(self.directory / args.cache_placement_trace, args.workers)
+            self.cache_executor = ThreadPoolExecutor(1)
 
     def journal(self, value):
         self.log.write(json.dumps(dict(at=time.time(), monotonic=time.monotonic(), **value)) + "\n")
@@ -123,6 +135,8 @@ class PlannerManager:
             self.telemetry.halt.set()
             self.clock_pool.shutdown(wait=False, cancel_futures=True)
             self.onboarding_pool.shutdown(wait=False, cancel_futures=True)
+            if self.cache_executor:
+                self.cache_executor.shutdown(wait=False, cancel_futures=True)
             self.log.close()
             self.observations.close()
 
@@ -138,6 +152,10 @@ class PlannerManager:
         self.check_initial_assignment(s)
         row = dict(at=time.monotonic(), wall=time.time(), snapshot=s)
         self.observations.write(json.dumps(row) + "\n")
+        if not self.scripted:
+            self.recovery.observe(row)
+            if self.cache_history is not None:
+                self.observe_cache(row)
         if self.start_mono is None:
             self.watch_cold_start(row)
         if self.replay_dir and self.start_mono is not None and now >= self.start_mono + float(os.environ["PEAR_PLANNER_REPLAY_SECONDS"]):
@@ -146,12 +164,54 @@ class PlannerManager:
             self.add_sample(s, row)
         if self.start_mono is not None and now >= self.learning_end and self.controller is None:
             self.finish_learning(s)
+        if self.controller is not None and not self.scripted and self.try_recovery(s, row):
+            return
         if self.controller is not None and self.script and now >= self.start_mono + self.script[0][0]:
             at_s, change = self.script.pop(0)
             apply_script(s, {self.node_urls[n]: r for n, r in change.items()}, self.client, self.journal, at_s)
         elif (self.controller is not None and not self.scripted and now >= self.next_decision
               and len(self.samples) >= 2):
             self.decide(s, row)
+
+    def observe_cache(self, row):
+        self.cache_history.observe(row)
+        now = row["at"]
+        if self.cache_task is not None and self.cache_task.done():
+            try:
+                admissions, completions, errors = self.cache_task.result()
+                joined = self.cache_history.ingest(admissions, completions, row["wall"])
+                self.journal(dict(event="candidate_cache_observed", admissions=len(admissions),
+                                  completions=len(completions), matched=joined, errors=errors))
+            except (OSError, ValueError, KeyError) as error:
+                self.journal(dict(event="candidate_cache_unavailable", error=str(error)))
+            self.cache_task = None
+        if self.cache_task is None and now >= self.next_cache_read:
+            self.next_cache_read = now + self.args.slice_secs / 2
+            self.cache_task = self.cache_executor.submit(self.cache_reader.read)
+
+    def try_recovery(self, s, row):
+        decision = self.recovery.decision(s["assignment"], self.node_urls)
+        if decision is None or s.get("draining") or self.controller.prediction_awaiting_drain:
+            return False
+        try:
+            residual = transition_residual(s, adjusted_loads(backend_loads(self.args.router_url)))
+        except (OSError, ValueError):
+            return False
+        if residual:
+            return False
+        # Disarm before the CAS. A lost reply is resolved by adoption at the next poll.
+        self.recovery.clear()
+        self.journal(dict(event="shrink_recovery_triggered", decision=decision))
+        self.apply(s, decision)
+        self.restart_decision_window(row)
+        return True
+
+    def restart_decision_window(self, row):
+        self.first_decision = False
+        self.samples = [row]
+        self.next_decision = row["at"] + self.period
+        # A calibration task from an earlier assignment cannot be used for this window.
+        self.onboarding_task = self.onboarding_samples = None
 
     def read_router(self):
         """The router's roles and completed workload; None while the router is unreachable."""
@@ -234,7 +294,8 @@ class PlannerManager:
         """Raw observations stay complete; only prediction samples skip the post-switch exclusion."""
         if self.controller is not None and s["assignment"] != self.controller.assignment:
             self.controller.adopt(s, row["at"], self.journal)
-            self.next_decision = max(self.next_decision, row["at"] + self.period)
+            self.recovery.clear()
+            self.restart_decision_window(row)
         disposition = (self.controller.prediction_observation(s, row["at"], self.journal) if self.controller
                        else "included")
         if disposition == "excluded":
@@ -274,7 +335,8 @@ class PlannerManager:
                                          fit_digest=hashlib.sha256(raw).hexdigest(),
                                          exclusion_s=args.post_switch_exclusion_secs, slice_secs=args.slice_secs,
                                          switch_standard_errors=args.switch_standard_errors,
-                                         observation_gap_max_secs=args.observation_gap_max_secs)
+                                         observation_gap_max_secs=args.observation_gap_max_secs,
+                                         min_relative_gain=args.min_relative_gain, cache_history=self.cache_history)
             self.journal(dict(event="warmup_fit_completed", learning_s=self.learning,
                               fit_failures=fitted["fit_failures"],
                               origins={n: {r: v[r]["origin"] for r in ("prefill", "decode")}
@@ -324,6 +386,8 @@ class PlannerManager:
         except (OSError, ValueError, RuntimeError) as error:
             self.controller.skip(s, f"role update failed: {error!r}", self.journal)
             return
+        if decision["action"] == "switch":
+            self.recovery.confirmed(s["assignment"], assignment, self.controller.prediction_excluded_from)
         save(self.directory / "role-state.json", dict(assignment=assignment))
 
 

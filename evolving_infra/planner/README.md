@@ -127,9 +127,26 @@ $$g_i = \Theta(\mathcal{P}', \mathcal{D}'; \bar{w}_i, \bar{q}_i) - \Theta(\mathc
 
 A candidate qualifies when its mean gain exceeds two standard errors,
 $\bar{g} > 2\sigma_g/\sqrt{m}$ (`--switch-standard-errors`), so a burst that lasts a minute or
-two does not trigger a switch. The planner moves to the qualifying candidate with the largest
+two can fail this test. Its gain must also reach 2% of the mean current request rate
+(`--min-relative-gain`). The planner moves to the qualifying candidate with the largest
 $\bar{g}$ (with equal gains, the one that changes fewer workers) in one compare-and-set update
 of the router's roles. It never retries an update whose answer is lost.
+
+With `--cache-placement-trace`, the planner pairs each router reservation with the selected prefill
+worker's terminal request record. It attributes the measured input and cached tokens to the physical
+prefill pool at admission. Predictions for that same pool use closed admission minutes with similar
+prompt lengths and concurrency. The router flag `--symmetric-pd-trace-session-moves` also records
+session identity. With this field the planner compares the count of distinct recent sessions on
+each worker, projecting sessions displaced from the candidate pool evenly across its workers.
+The predicted prefix changes both the uncached token count and causal attention work. The current
+split uses its measured workload. A candidate without comparable history initially uses that workload.
+
+After a confirmed prefill shrink the planner checks the latest 60 seconds at every router poll.
+It restores the preceding physical role map when the mean prefill-pending population exceeds
+the mean prefill-completed population, completed requests/s drop, and uncached tokens per
+completed request reach 1.5 times their pre-shrink level. Both populations count requests with
+a decode reservation that have yet to finish. A recovery waits for drains and old-role requests,
+uses one router compare-and-set, and starts a new decision period.
 
 After a switch, the router drains the moved workers. The planner skips the samples until the
 drain is over and for 120 seconds after it (`--post-switch-exclusion-secs`), so the next decision
