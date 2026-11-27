@@ -1,3 +1,4 @@
+# Adapted from SGLang python/sglang/srt/models/qwen3_vl.py (commit 297e54fd10), modified for evolving-infra.
 # Copyright 2025 Qwen Team
 # Copyright 2025 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -1442,6 +1443,13 @@ class Qwen3VLForConditionalGeneration(nn.Module):
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         _require_vision(self)
         image_grid_thw = torch.concat([item.image_grid_thw for item in items], dim=0)
+        # Called only for the images the embedding routine must encode (cache
+        # misses): the planner's prefill model gets the vision work of those.
+        for item in items:
+            data = item.model_specific_data
+            work = data.get("vision_matmul_flops_per_encode", 0)
+            if work:
+                data["vision_matmul_flops"] = data.get("vision_matmul_flops", 0) + work
         return self._get_visual_feature(items, image_grid_thw)
 
     def get_video_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:

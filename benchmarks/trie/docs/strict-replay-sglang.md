@@ -14,7 +14,8 @@ Use `strict_replay=true`. Before the benchmark timer starts, the client:
    prompts from `recorded_assistant`;
 3. resolves one fixed output-token sequence for every generate event;
 4. sends that sequence as `forced_output_token_ids`;
-5. uses greedy target sampling (`temperature=0`, `top_p=1`, `top_k=1`);
+5. uses greedy target sampling (`temperature=0`, `top_p=1`, `top_k=1`); with
+   `replay_output_mode=model` the client's `temperature`, `top_p` and `top_k` apply instead;
 6. verifies that SGLang returned exactly the requested token IDs.
 
 SGLang still executes the target model, scheduler, configured transfer and

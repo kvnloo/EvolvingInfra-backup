@@ -20,6 +20,7 @@ from decoupled_engine.kernels.ops.attention.trtllm_mha_page_table import (
 )
 from decoupled_engine.kernels.ops.attention.utils import assert_buffer_fits
 from decoupled_engine.srt.configs.model_config import AttentionArch
+from decoupled_engine.srt.environ import envs
 from decoupled_engine.srt.layers.attention.base_attn_backend import AttentionBackend
 from decoupled_engine.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
@@ -221,6 +222,24 @@ class FlashAttentionBackend(AttentionBackend):
         self.needs_cpu_seq_lens = self._kv_shard_pool is not None
 
         self.topk = get_spec().speculative_eagle_topk or 0
+        if not model_runner.is_draft_worker:
+            from decoupled_engine.srt.speculative.pear_tree import tree_enabled
+
+            if tree_enabled():
+                # A DFlash2 tree verify (SGLANG_PEAR_TREE) takes the cascade path:
+                # prefix through the page table, nodes through the tree's ancestor mask.
+                self.topk = max(self.topk, 2)
+        self._cascade_sched_once = bool(envs.SGLANG_PEAR_FA3_SCHED_ONCE.get())
+        self._pear_fused_suffix = bool(envs.SGLANG_PEAR_TREE_FUSED_SUFFIX.get())
+        self._pear_suffix_logged = False
+        self._fused_expand_metadata = envs.SGLANG_PEAR_FUSED_EXPAND_METADATA.get()
+        self._tree_budget = False
+        if not model_runner.is_draft_worker and self.topk > 1:
+            from decoupled_engine.srt.speculative.pear_tree import tree_enabled
+            from decoupled_engine.srt.speculative.pear_verify_budget import budget_table
+
+            # SGLANG_PEAR_VERIFY_BUDGET: verify graphs run packed rows.
+            self._tree_budget = tree_enabled() and budget_table() is not None
         self.speculative_num_steps = speculative_num_steps
         self.speculative_num_draft_tokens = get_spec().speculative_num_draft_tokens
         if (
@@ -405,6 +424,97 @@ class FlashAttentionBackend(AttentionBackend):
                 else None
             ),
         )
+
+    def _tree_verify_rows(self, bs: int) -> int:
+        """Query rows of a captured tree verify of bs requests: the batch-wide budget's
+        packed rows (SGLANG_PEAR_VERIFY_BUDGET), else N per request."""
+        n = int(self.speculative_num_draft_tokens)
+        if self._tree_budget:
+            from decoupled_engine.srt.speculative.pear_verify_budget import rows_for
+
+            return rows_for(bs, n)
+        return bs * n
+
+    def _tree_packed_expand_metadata(
+        self, metadata_expand, pack, tree_mask, seq_lens, req_pool_indices
+    ) -> None:
+        """Suffix (expand) metadata of a packed tree verify: packed row r is node i of
+        request b (``pack.p2d[r] = b * N + i``) and attends to the slots of its ancestors
+        and itself; padding rows attend to one slot."""
+        from decoupled_engine.srt.speculative.pear_tree import tree_mask_rows
+
+        n = int(self.speculative_num_draft_tokens)
+        rows = pack.rows
+        if self._fused_expand_metadata and pack.p2d.is_cuda and n <= 64:
+            from decoupled_engine.srt.speculative.pear_verify_budget import (
+                fill_packed_expand_metadata,
+            )
+
+            fill_packed_expand_metadata(
+                pack.p2d, tree_mask, seq_lens, req_pool_indices, self.req_to_token,
+                metadata_expand.page_table[:rows], metadata_expand.cache_seqlens_int32[:rows],
+                metadata_expand.cu_seqlens_k[1 : rows + 1],
+            )
+            return
+        p2d = pack.p2d
+        valid = p2d >= 0
+        dense = p2d.clamp(min=0)
+        req = torch.div(dense, n, rounding_mode="floor")
+        offsets = torch.arange(n, device=p2d.device)
+        mask = tree_mask_rows(tree_mask, seq_lens.numel())[dense]
+        mask = torch.where(valid[:, None], mask, offsets[None, :] == 0)
+        cols = seq_lens.to(torch.int64)[req][:, None] + offsets[None, :]
+        slots = self.req_to_token[req_pool_indices[req][:, None], cols]
+        keys = torch.where(mask, offsets[None, :], offsets[None, :] + n)
+        _, sort_order = torch.sort(keys, dim=1)
+        metadata_expand.page_table[:rows].copy_(slots.gather(1, sort_order))
+        metadata_expand.cache_seqlens_int32[:rows].copy_(mask.sum(dim=1))
+        metadata_expand.cu_seqlens_k[1 : rows + 1].copy_(
+            torch.cumsum(metadata_expand.cache_seqlens_int32[:rows], dim=0, dtype=torch.int32)
+        )
+
+    def _cascade_prefix_scheduler_metadata(
+        self,
+        metadata,
+        layer_id: int,
+        *,
+        q: torch.Tensor,
+        key_cache: torch.Tensor,
+        page_table: torch.Tensor,
+        cache_seqlens: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        max_seqlen_q: int,
+        window_size,
+        softcap: float,
+    ) -> Optional[torch.Tensor]:
+        """FA3 scheduler metadata of the tree-verify prefix call (paged, non-causal, no new
+        keys), computed once per forward instead of inside every attention layer. The first
+        full-attention layer of a forward (the smallest layer id) recomputes it, eager or
+        captured; later layers reuse it. The arguments are those FA3 derives for that call,
+        so the kernel runs the same schedule."""
+        if self._get_scheduler_metadata is None or self.fa_impl_ver != 3:
+            return None
+        first = getattr(metadata, "_pear_sched_layer", None)
+        if first is None or layer_id <= first:
+            page_size = key_cache.shape[1]
+            metadata._pear_sched = self._get_scheduler_metadata(
+                batch_size=cache_seqlens.shape[0],
+                max_seqlen_q=max_seqlen_q,
+                max_seqlen_k=page_table.shape[1] * page_size,
+                num_heads=q.shape[-2],
+                num_heads_k=key_cache.shape[-2],
+                headdim=q.shape[-1],
+                cache_seqlens=cache_seqlens,
+                qkv_dtype=key_cache.dtype,
+                cu_seqlens_q=cu_seqlens_q,
+                page_size=page_size,
+                causal=False,
+                window_size=window_size,
+                has_softcap=softcap > 0,
+                num_splits=self.num_splits,
+            )
+            metadata._pear_sched_layer = layer_id
+        return metadata._pear_sched
 
     def _compute_scheduler_metadata(
         self, batch_size, max_seq_len_k, cache_seqlens, cu_seqlens_q
@@ -1120,24 +1230,34 @@ class FlashAttentionBackend(AttentionBackend):
                 cols = offsets.expand(
                     forward_batch.seq_lens.numel(), -1
                 ) + forward_batch.seq_lens.unsqueeze(1)
-                cum_len = torch.nn.functional.pad(
-                    torch.cumsum(
-                        (
-                            forward_batch.seq_lens + self.speculative_num_draft_tokens
-                        ).repeat_interleave(self.speculative_num_draft_tokens),
-                        dim=0,
-                    ),
-                    (1, 0),
-                )[:-1]
-                mask_extraction_indices = (
-                    cols.repeat_interleave(self.speculative_num_draft_tokens, dim=0)
-                    + cum_len[:, None]
-                ).view(1, -1)
-                mask = forward_batch.spec_info.custom_mask[
-                    mask_extraction_indices
-                ].view(
-                    -1, self.speculative_num_draft_tokens
-                )  # (bsz * draft_num, draft_num)
+                tree_mask = getattr(forward_batch.spec_info, "tree_mask", None)
+                if tree_mask is not None:
+                    # SGLANG_PEAR_TREE: [bs, N, N] ancestor-or-self rows of the tree.
+                    from decoupled_engine.srt.speculative.pear_tree import (
+                        tree_mask_rows,
+                    )
+
+                    mask = tree_mask_rows(tree_mask, forward_batch.seq_lens.numel())
+                else:
+                    cum_len = torch.nn.functional.pad(
+                        torch.cumsum(
+                            (
+                                forward_batch.seq_lens
+                                + self.speculative_num_draft_tokens
+                            ).repeat_interleave(self.speculative_num_draft_tokens),
+                            dim=0,
+                        ),
+                        (1, 0),
+                    )[:-1]
+                    mask_extraction_indices = (
+                        cols.repeat_interleave(self.speculative_num_draft_tokens, dim=0)
+                        + cum_len[:, None]
+                    ).view(1, -1)
+                    mask = forward_batch.spec_info.custom_mask[
+                        mask_extraction_indices
+                    ].view(
+                        -1, self.speculative_num_draft_tokens
+                    )  # (bsz * draft_num, draft_num)
 
                 # shift table indices to avoid padding
                 # non_masked_page_table [[8, 9, 10],   mask (display with int format) [[1, 0, 0],
@@ -1786,8 +1906,33 @@ class FlashAttentionBackend(AttentionBackend):
                     **kwargs,
                 )
             else:
+                q_fa = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+                fa_kwargs = kwargs
+                if (
+                    use_cascade_attn
+                    and self._cascade_sched_once
+                    and not use_local_attn
+                    and not layer.is_cross_attention
+                    and not kwargs
+                ):
+                    # SGLANG_PEAR_FA3_SCHED_ONCE: the tree-verify prefix call's scheduler
+                    # metadata, computed by the first attention layer of the forward.
+                    fa_kwargs = {
+                        "scheduler_metadata": self._cascade_prefix_scheduler_metadata(
+                            metadata,
+                            layer.layer_id,
+                            q=q_fa,
+                            key_cache=key_cache,
+                            page_table=page_table,
+                            cache_seqlens=cache_seqlens,
+                            cu_seqlens_q=cu_seqlens_q,
+                            max_seqlen_q=max_seqlen_q,
+                            window_size=window_size,
+                            softcap=layer.logit_cap,
+                        )
+                    }
                 result = flash_attn_with_kvcache(
-                    q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                    q=q_fa,
                     k_cache=key_cache,
                     v_cache=value_cache,
                     page_table=page_table,
@@ -1803,7 +1948,7 @@ class FlashAttentionBackend(AttentionBackend):
                     num_splits=self.num_splits,
                     out=_fa_out,
                     ver=self.fa_impl_ver,
-                    **kwargs,
+                    **fa_kwargs,
                 )
 
             if return_lse and not use_cascade_attn:
@@ -1816,7 +1961,10 @@ class FlashAttentionBackend(AttentionBackend):
                 o, softmax_lse, *rest = result
             if (
                 use_cascade_attn
-                and forward_batch.spec_algorithm.is_uno()
+                and (forward_batch.spec_algorithm.is_uno() or (
+                    self._pear_fused_suffix and forward_batch.spec_algorithm.is_dflash_family()
+                    and window_size == (-1, -1)
+                ))
                 and can_use_fused_suffix_attention_merge(
                     layer=layer,
                     q=q,
@@ -1826,6 +1974,10 @@ class FlashAttentionBackend(AttentionBackend):
                 )
             ):
                 suffix_metadata = self.forward_metadata_spec_decode_expand
+                if self._pear_fused_suffix and not self._pear_suffix_logged:
+                    import logging
+                    logging.getLogger(__name__).info("PEAR transfer study: fused DFlash suffix active")
+                    self._pear_suffix_logged = True
                 o = merge_suffix_attention_in_place(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
                     k_cache=key_cache.view(-1, layer.tp_k_head_num, layer.head_dim),
@@ -2857,21 +3009,36 @@ class FlashAttentionBackend(AttentionBackend):
                     "page_table"
                 ][:bs, :]
 
+                rows = self._tree_verify_rows(bs)
+                if rows < bs * self.speculative_num_draft_tokens:
+                    # SGLANG_PEAR_VERIFY_BUDGET: a packed layout valid for the capture;
+                    # each replay writes the live one.
+                    from decoupled_engine.srt.speculative.pear_verify_budget import (
+                        packed_layout,
+                        uniform_counts,
+                    )
+
+                    qo, _, _ = packed_layout(
+                        uniform_counts(bs, rows, self.speculative_num_draft_tokens, device),
+                        rows,
+                        self.speculative_num_draft_tokens,
+                    )
+                    # Its own buffer: the shared one keeps the uniform layout of
+                    # the unpacked batch sizes.
+                    metadata.cu_seqlens_q = qo
                 metadata_expand.cache_seqlens_int32 = (
-                    self.target_verify_metadata_topk_expand["cache_seqlens"][
-                        : bs * self.speculative_num_draft_tokens
-                    ]
+                    self.target_verify_metadata_topk_expand["cache_seqlens"][:rows]
                 )
                 metadata_expand.max_seq_len_q = 1
                 metadata_expand.cu_seqlens_q = self.target_verify_metadata_topk_expand[
                     "cu_seqlens_q"
-                ][: bs * self.speculative_num_draft_tokens + 1]
+                ][: rows + 1]
                 metadata_expand.cu_seqlens_k = self.target_verify_metadata_topk_expand[
                     "cu_seqlens_k"
-                ][: bs * self.speculative_num_draft_tokens + 1]
+                ][: rows + 1]
                 metadata_expand.page_table = self.target_verify_metadata_topk_expand[
                     "page_table"
-                ][: bs * self.speculative_num_draft_tokens]
+                ][:rows]
 
                 self.target_verify_metadata_topk_normal[bs] = metadata
                 self.target_verify_metadata_topk_expand[bs] = metadata_expand
@@ -3215,6 +3382,21 @@ class FlashAttentionBackend(AttentionBackend):
 
                 # 2. The second half of metadata for draft tokens (per_batch_num_tokens = topk)
                 metadata_expand = self.target_verify_metadata_topk_expand[bs]
+                tree_pack = getattr(spec_info, "tree_pack", None)
+                if tree_pack is not None:
+                    # SGLANG_PEAR_VERIFY_BUDGET: packed rows; the prefix call takes the
+                    # packed rows per request, the suffix call one packed row each.
+                    metadata.cu_seqlens_q.copy_(tree_pack.qo_indptr)
+                    self._tree_packed_expand_metadata(
+                        metadata_expand,
+                        tree_pack,
+                        spec_info.tree_mask,
+                        seq_lens,
+                        req_pool_indices,
+                    )
+                    self.forward_metadata = metadata
+                    self.forward_metadata_spec_decode_expand = metadata_expand
+                    return
 
                 # metadata_expand.max_seq_len_q = 1, already set in capture
                 # metadata_expand.cu_seqlens_q already set in capture
@@ -3223,27 +3405,38 @@ class FlashAttentionBackend(AttentionBackend):
                 ).unsqueeze(0)  # shape: (1, self.speculative_num_draft_tokens)
 
                 cols = offsets.expand(seq_lens.numel(), -1) + seq_lens.unsqueeze(1)
-                cum_len = torch.nn.functional.pad(
-                    torch.cumsum(
-                        (
-                            seq_lens + self.speculative_num_draft_tokens
-                        ).repeat_interleave(self.speculative_num_draft_tokens),
-                        dim=0,
-                    ),
-                    (1, 0),
-                )[:-1]
-                mask_extraction_indices = (
-                    cols.repeat_interleave(self.speculative_num_draft_tokens, dim=0)
-                    + cum_len[:, None]
-                ).view(1, -1)
-                # avoid extracting padded seq indices which will be out of boundary
-                mask_extraction_indices[
-                    :,
-                    spec_info.positions.numel() * self.speculative_num_draft_tokens :,
-                ].fill_(0)
-                mask = spec_info.custom_mask[mask_extraction_indices].view(
-                    -1, self.speculative_num_draft_tokens
-                )  # (bsz * draft_num, draft_num)
+                tree_mask = getattr(spec_info, "tree_mask", None)
+                if tree_mask is not None:
+                    # SGLANG_PEAR_TREE: [bs, N, N] ancestor-or-self rows of the tree;
+                    # graph padding rows see only themselves.
+                    from decoupled_engine.srt.speculative.pear_tree import (
+                        tree_mask_rows,
+                    )
+
+                    mask = tree_mask_rows(tree_mask, seq_lens.numel())
+                else:
+                    cum_len = torch.nn.functional.pad(
+                        torch.cumsum(
+                            (
+                                seq_lens + self.speculative_num_draft_tokens
+                            ).repeat_interleave(self.speculative_num_draft_tokens),
+                            dim=0,
+                        ),
+                        (1, 0),
+                    )[:-1]
+                    mask_extraction_indices = (
+                        cols.repeat_interleave(self.speculative_num_draft_tokens, dim=0)
+                        + cum_len[:, None]
+                    ).view(1, -1)
+                    # avoid extracting padded seq indices which will be out of boundary
+                    mask_extraction_indices[
+                        :,
+                        spec_info.positions.numel()
+                        * self.speculative_num_draft_tokens :,
+                    ].fill_(0)
+                    mask = spec_info.custom_mask[mask_extraction_indices].view(
+                        -1, self.speculative_num_draft_tokens
+                    )  # (bsz * draft_num, draft_num)
 
                 col_indices = offsets.expand(
                     mask.shape[0], self.speculative_num_draft_tokens

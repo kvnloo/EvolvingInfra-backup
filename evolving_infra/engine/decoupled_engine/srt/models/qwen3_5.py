@@ -279,6 +279,26 @@ if _is_cuda:
     from decoupled_engine.kernels.ops.attention.fused_qk_rmsnorm_rope_gate import (
         fused_qk_gemma_rmsnorm_rope_gate,
     )
+    from decoupled_engine.kernels.ops.attention.fused_qk_rmsnorm_rope_gate_view import (
+        fused_qk_gemma_rmsnorm_rope_gate_view,
+    )
+
+
+def _qk_norm_rope_rows() -> Optional[Tuple[int, int]]:
+    """(min, max) rows that take the gate-view q/k norm + RoPE kernel, or None when it is off."""
+    if not envs.SGLANG_PEAR_QK_NORM_ROPE_GATE_VIEW.get():
+        return None
+    lo, _, hi = envs.SGLANG_PEAR_QK_NORM_ROPE_ROWS.get().partition(":")
+    return int(lo), int(hi)
+
+
+_QK_NORM_ROPE_ROWS = _qk_norm_rope_rows() if _is_cuda else None
+
+
+def _use_qk_norm_rope_gate_view(rows: int) -> bool:
+    return _QK_NORM_ROPE_ROWS is not None and (
+        _QK_NORM_ROPE_ROWS[0] <= rows <= _QK_NORM_ROPE_ROWS[1]
+    )
 
 if _is_cpu:
     _fused_sigmoid_mul_cpu = torch.ops.sgl_kernel.fused_sigmoid_mul_cpu
@@ -1469,6 +1489,25 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             )
         else:
             q_gate, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        if self.attn_output_gate and _use_qk_norm_rope_gate_view(q_gate.shape[0]):
+            q, k, gate = fused_qk_gemma_rmsnorm_rope_gate_view(
+                q_gate,
+                k,
+                self.q_norm.weight.data,
+                self.k_norm.weight.data,
+                self.rotary_emb.cos_sin_cache,
+                positions,
+                self.q_norm.variance_epsilon,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                self.rotary_emb.rotary_dim,
+                has_gate=True,
+                mrope_axis_map=(
+                    self.rotary_emb.axis_map if positions.dim() == 2 else None
+                ),
+            )
+            return q, k, v, gate
         q_out, k_out, gate_out = fused_qk_gemma_rmsnorm_rope_gate(
             q_gate,
             k,
@@ -1885,6 +1924,18 @@ class Qwen3_5ForCausalLM(nn.Module):
             logger.info(
                 "Packed BF16/FP8 GDN input projection enabled for %d layers", packed
             )
+        elif _is_cuda and envs.SGLANG_PEAR_GDN_FUSED_IN_PROJ.get():
+            self.use_fused_gdn_in_proj()
+
+    def use_fused_gdn_in_proj(self) -> None:
+        """Stack each GDN layer's qkvz and ba projection weights (this rank's rows of both)
+        into one BF16 weight; batches of at most 1024 rows then project with one GEMM."""
+        packed = 0
+        for module in self.modules():
+            if isinstance(module, Qwen3_5GatedDeltaNet):
+                module.finalize_fused_in_proj()
+                packed += int(module._fused_in_proj_weight is not None)
+        logger.info("One-GEMM GDN input projection for %d layers", packed)
 
     def set_dflash_layers_to_capture(self, layers_to_capture: list[int]):
         self.layers_to_capture = layers_to_capture

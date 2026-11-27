@@ -49,6 +49,35 @@ def encode_json(value) -> bytes:
     """
     return orjson.dumps(value)
 
+def check_image_config(value: dict) -> None:
+    """Refuse an image_config that is not exactly a layout of the engine's image_layout.py.
+
+    Each layout repeats this configuration, and the engine rejects one whose
+    configuration differs from its own frozen fields, so a misconfigured node fails
+    at startup instead of on every image request.
+
+    Raises:
+        ModuleNotFoundError: The engine's image layout file is not reachable.
+        ValueError: The configuration is not the frozen fields of a supported layout.
+    """
+    from ._engine import image_layout
+
+    try:
+        frozen = image_layout().image_config(value, value.get("image_token_id"))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"image_config is not a supported image layout: {exc}") from exc
+    if frozen != value:
+        raise ValueError("image_config must hold exactly the layout's fields")
+
+
+# Log-probability options passed unchanged to the engines: name -> (type, minimum).
+LOGPROB_OPTIONS = {
+    "return_logprob": (bool, None),
+    "logprob_start_len": (int, -1),
+    "top_logprobs_num": (int, 0),
+}
+
+
 class TokenizerService:
     """Serve preparation, forwarding and release through one CPU result store.
 
@@ -67,6 +96,8 @@ class TokenizerService:
             None; exposes the FastAPI app without starting an HTTP listener.
         """
         self.config, self.hasher = config, hasher
+        if config.image_config is not None:
+            check_image_config(config.image_config)
         self.store = Store(max_bytes=config.max_staging_bytes, ttl=config.ttl_seconds)
         self.client = client
         self.ready = False
@@ -281,10 +312,13 @@ class TokenizerService:
                 not isinstance(p, dict) or p.get("type") not in {"text", "image_url"} for p in content
             ):
                 raise ProtocolError(422, "UNSUPPORTED_INPUT", "Only text and uploaded images are supported.")
-        if set(gen) - {"sampling_params", "stream", "return_prompt_token_ids"}:
+        if set(gen) - {"sampling_params", "stream", "return_prompt_token_ids", *LOGPROB_OPTIONS}:
             raise ProtocolError(
                 422, "UNSUPPORTED_OPTION", "Generation option is outside the supported protocol."
             )
+        for key, (kind, low) in LOGPROB_OPTIONS.items():
+            if key in gen and (type(gen[key]) is not kind or (low is not None and gen[key] < low)):
+                raise ProtocolError(422, "UNSUPPORTED_OPTION", f"Invalid {key}.")
         params = gen.get("sampling_params")
         if not isinstance(params, dict) or type(gen.get("stream")) is not bool:
             raise ProtocolError(

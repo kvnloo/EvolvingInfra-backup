@@ -32,7 +32,10 @@ requests.
    top-k and top-p, with `fixed_batch_client.py --logprobs K`.
 2. Score both runs with `--score-top K`, the same K. K is large enough when, at every position, the
    scorer's K tokens hold every token the decoding rule can output: K ≥ top_k when top_k is set,
-   otherwise tokens holding at least top_p of the probability (0.999 when top_p is 1).
+   otherwise tokens holding at least top_p of the probability (0.999 when top_p is 1). Without top_k the
+   nucleus of a few flat positions is larger than any K a run can keep: `token_forcing.py` keeps such a
+   position with its d, still a lower bound, counts it, and gives no verdict when they exceed 0.01 % of a
+   side's positions.
 3. Run `token_forcing.py probability --base <AR's scored runs> --cand <stock's scored runs>`.
 4. Under sampling, run Procedure 4 on stock's sampling code.
 

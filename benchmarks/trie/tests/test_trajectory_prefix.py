@@ -181,3 +181,57 @@ def test_prefix_requires_token_authoritative_replay():
         with pytest.raises(ValueError, match="requires strict_replay"):
             await run(client, [ReplayTrace("t", [generate([1])])], trajectory_prefix_tokens=10, strict_replay=False)
     asyncio.run(scenario())
+
+
+def test_prefix_pool_excludes_added_chat_reasoning_and_media_tokens():
+    manager = object.__new__(TokenizerManager)
+    # Chat, reasoning and image-placeholder tokens are added tokens; a tokenizer need not list
+    # them as special (the PEAR checkpoint lists only <|endoftext|> and <|im_end|>).
+    manager._tokenizer = SimpleNamespace(
+        all_special_ids=[0],
+        added_tokens_decoder={0: "eos", 400: "<|im_start|>", 401: "<think>", 402: "<|image_pad|>"},
+        get_vocab=lambda: {**{str(n): n for n in range(100, 400)}, "eos": 0, "<|im_start|>": 400,
+                           "<think>": 401, "<|image_pad|>": 402},
+    )
+    assert manager.regular_token_ids == tuple(range(100, 400))
+
+
+def test_episode_copies_get_their_own_prefix_robot_salt_and_identity(tmp_path):
+    async def scenario():
+        writer = ClientLifecycleWriter(tmp_path / "events.jsonl", "run", "cell", "off", 2)
+        client = CaptureClient(writer, mode="model")
+        episode = ReplayTrace("pear-libero/e", [generate([1, 2, 3]), generate([1, 2, 3, 7, 8, 4])])
+        salts = []
+        original = client._execute_request
+
+        async def execute(prompt, max_tokens, **kwargs):
+            salts.append(kwargs.get("cache_salt"))
+            return await original(prompt, max_tokens, **kwargs)
+
+        client._execute_request = execute
+        # Two robots replay four copies of one episode, one copy after another.
+        result = await run(client, [episode] * 4, concurrency=2, trajectory_prefix_tokens=10,
+                           cache_salt_mode="session")
+        assert result.failed_requests == 0 and result.completed_model_requests == 8
+        events = [json.loads(line) for line in writer.output_path.read_text().splitlines()]
+        done = [e for e in events if e["event"] == "CLIENT_COMPLETE"]
+        copies = {}
+        for event in done:
+            key = (event["request"]["trace_id_hash"], event["request"]["cycle_id"])
+            copies.setdefault(key, []).append(event)
+        assert len(copies) == 4
+        assert len({e["attrs"]["trajectory_prefix_sha256"] for e in done}) == 4
+        for turns in copies.values():
+            assert len({e["attrs"]["trajectory_prefix_sha256"] for e in turns}) == 1
+            assert len({e["attrs"]["robot"] for e in turns}) == 1
+        # Each robot runs two copies back to back.
+        robots = [turns[0]["attrs"]["robot"] for turns in copies.values()]
+        assert sorted(robots) == [0, 0, 1, 1]
+        prefixes = {tuple(prompt[:10]) for prompt, _, _ in client.calls}
+        assert len(prefixes) == 4
+        # Copies share no prefix: their first tokens already differ.
+        firsts = [prompt for prompt, _, _ in client.calls if prompt[10:] == [1, 2, 3]]
+        assert all(a[0] != b[0] or a[:10] != b[:10] for i, a in enumerate(firsts) for b in firsts[i + 1:])
+        assert len(set(salts)) == 4 and None not in salts
+
+    asyncio.run(scenario())

@@ -123,7 +123,7 @@ def _prepared_description(prepared: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("expected block hashes, not raw input tokens")
     if "image_config" in spec:
         image = spec["image_config"]
-        if isinstance(image, dict) and image.get("layout_type") == "kimi_k25":
+        if isinstance(image, dict) and image.get("layout_type") in ("kimi_k25", "qwen3_5"):
             # Validate the same checkpoint contract that T and the engine use.
             # The shared CPU module imports neither SGLang nor Torch.
             from evolving_infra.router.frontend._engine import image_layout
@@ -133,7 +133,7 @@ def _prepared_description(prepared: Mapping[str, Any]) -> dict[str, Any]:
             try:
                 normalized = image_config(image, image["image_token_id"])
                 if normalized != image:
-                    raise ValueError("Kimi image contract requires canonical fields")
+                    raise ValueError("Image contract requires canonical fields")
             except (KeyError, TypeError, ValueError) as error:
                 raise ValueError("invalid image preprocessing contract") from error
         else:

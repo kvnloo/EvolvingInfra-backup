@@ -56,6 +56,18 @@ class DFlashVerifyInput(SpecInput):
     # part of it this verify writes (`KVLocPlan.write_ids`).
     kv_loc_plan: Optional[KVLocPlan] = None
     kv_loc_cols: Optional[Cols] = None
+    # Tree verify (SGLANG_PEAR_TREE): first-child / next-sibling links [bs, N] int32 the GDN
+    # tree kernels read, and the [bs, N, N] ancestor-or-self mask of the tree attention.
+    retrieve_next_token: Optional[torch.Tensor] = None
+    retrieve_next_sibling: Optional[torch.Tensor] = None
+    tree_mask: Optional[torch.Tensor] = None
+    # Tree verify with a batch-wide budget (SGLANG_PEAR_VERIFY_BUDGET): the packed rows
+    # (pear_verify_budget.TreePack); the verify graph runs only these rows.
+    tree_pack: Optional[object] = None
+    # Set inside a packed verify graph: the static packed-to-dense row map and the packed
+    # rows' offsets per request.
+    tree_pack_p2d: Optional[torch.Tensor] = None
+    tree_pack_qo: Optional[torch.Tensor] = None
 
     def __post_init__(self):
         super().__init__(spec_input_type=SpecInputType.DFLASH_VERIFY)

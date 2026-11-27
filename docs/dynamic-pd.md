@@ -128,7 +128,7 @@ python -m evolving_infra.planner control --config planner.json --decision-period
 | `--scratch-dir` | Trace copies and snapshots (large; node-local is fine). |
 | `--hosts` | Worker hosts, a JSON list of `{index, ip}`. |
 | `--workers` | Workers, a JSON list as above. `node` must be `node<idx>`; `name` is the worker's trace subdirectory under `--root`; the router starts with the `initial_role`s. |
-| `--prefill-shape-prior` | Prefill model shape for a worker whose own fit cannot separate the terms. Built in: `dsv4-flash-h200-tp4` (DeepSeek-V4-Flash, TP4, H200), `glm52-gb300-tp4` (GLM-5.2, TP4, GB300) and `kimi-k26-gb300-tp4` (Kimi-K2.6, TP4, GB300). Build one for another setup with `python -m evolving_infra.planner prior <report.json>`, or give `{"coefficients": [...]}`. |
+| `--prefill-shape-prior` | Prefill model shape for a worker whose own fit cannot separate the terms. Built in: `dsv4-flash-h200-tp4` (DeepSeek-V4-Flash, TP4, H200), `glm52-gb300-tp4` (GLM-5.2, TP4, GB300), `kimi-k26-gb300-tp4` (Kimi-K2.6, TP4, GB300) and `pear-qwen38-27b-h100-tp4` (Qwen3.8-27B-PEAR with images, TP4, H100). Build one for another setup with `python -m evolving_infra.planner prior <report.json>`, or give `{"coefficients": [...]}`. |
 | `--prefill-shape-prior-sha256` | Optional checksum that pins the prior. |
 
 **Method** ([how the planner works](../evolving_infra/planner/README.md#how-it-works)):

@@ -578,7 +578,9 @@ class EiMemory(msgspec.Struct):
     ] = 16.0
     enable_kv_session_retention: A[
         bool,
-        "Track versioned trajectory references for CPU KV eviction without enabling native session-cache behavior. Requires the unified FULL-only or FULL+SWA (e.g. DeepSeek-V4, any --dsv4-uniform-swa-residency) write-through HiCache.",
+        "Track versioned trajectory references for CPU KV eviction. Requires unified "
+        "write-through HiCache with FULL, FULL+SWA, or PEAR FULL+MAMBA with "
+        "SGLANG_PEAR_GDN_CACHE=1.",
     ] = False
     enable_dsv4_hicache_host_dedup: A[
         bool,

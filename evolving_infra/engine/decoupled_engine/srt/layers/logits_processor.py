@@ -463,6 +463,8 @@ class LogitsProcessor(nn.Module):
         return_full_logits: bool = False,
     ):
         super().__init__()
+        self._pear_direct_logits = bool(envs.SGLANG_PEAR_TREE_DIRECT_LOGITS.get())
+        self._pear_direct_logged = False
         self.config = config
         self.vocab_size = config.vocab_size
         self.logit_scale = logit_scale
@@ -1346,6 +1348,13 @@ class LogitsProcessor(nn.Module):
         if logits.shape[-1] > self.vocab_size:
             logits = logits[:, : self.vocab_size]
         logits_width = logits.shape[-1]
+        if (self._pear_direct_logits and logits_metadata.forward_mode.is_target_verify()
+                and logits_buffer is not None and logits_buffer.dtype == logits.dtype == torch.bfloat16
+                and logits_width == self.vocab_size and softcap is None and not self.final_logit_softcapping):
+            if not self._pear_direct_logged:
+                logger.info("PEAR transfer study: direct BF16 verify logits active")
+                self._pear_direct_logged = True
+            return logits
         if softcap is not None:
             if logits_buffer is None or tuple(logits_buffer.shape) != tuple(
                 logits.shape
@@ -1355,10 +1364,21 @@ class LogitsProcessor(nn.Module):
             return softcap_to_float32_logits(logits, softcap, logits_buffer)
         # The shared logits buffer is keyed by vocab width and rows; skip it
         # when this batch has a different logits shape than the graph buffer.
-        if logits_buffer is not None and tuple(logits_buffer.shape) == tuple(
-            logits.shape
+        if (
+            logits_buffer is not None
+            and tuple(logits_buffer.shape) == tuple(logits.shape)
+            and logits_buffer.dtype == logits.dtype
+            and logits_buffer.dtype != torch.float
         ):
-            assert logits_buffer.dtype == torch.float
+            # A bf16 verify buffer (SGLANG_PEAR_VERIFY_LOGITS_BF16) takes the bf16 lm_head
+            # output as is; its consumers widen it to fp32, which is exact.
+            logits_buffer.copy_(logits)
+            logits = logits_buffer
+        elif (
+            logits_buffer is not None
+            and tuple(logits_buffer.shape) == tuple(logits.shape)
+            and logits_buffer.dtype == torch.float
+        ):
             if logits.is_cuda and logits.dtype in (torch.float16, torch.bfloat16):
                 # Measured on GB300: torch's dtype-casting copy_ is ~2.8x slower.
                 return cast_to_float32_logits(logits, logits_buffer)

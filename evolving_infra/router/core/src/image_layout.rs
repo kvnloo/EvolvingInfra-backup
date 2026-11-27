@@ -2,24 +2,29 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Screenshot-aware token ids for token-id `/v1/completions` requests with
-//! uploaded images (`--image-layout-config`, Kimi K2.5/K2.6 only).
+//! uploaded images (`--image-layout-config`, Kimi K2.5/K2.6 and Qwen3.5).
 //!
 //! A replay client sends `prompt` = token ids with ONE placeholder
 //! (`image_token_id`) per image plus `image_data` = one base64 data URI per
-//! placeholder. The engine expands every placeholder to the image's
-//! MoonViT token count and keys its radix cache with the image's
-//! `pad_value`. Without this module the router routes on the placeholder
-//! ids: prompt length, prefix matches, uncached-token costs and pull hints
-//! are blind after the first screenshot.
+//! placeholder. The engine expands every placeholder to the image's token
+//! count and keys its radix cache with the image's `pad_value`. Without this
+//! module the router routes on the placeholder ids: prompt length, prefix
+//! matches, uncached-token costs and pull hints are blind after the first
+//! screenshot.
 //!
 //! This is a port of `image_layout.expand_image_layout` (engine
-//! `engine/decoupled_engine/image_layout.py`, Kimi branch): from each image's file
-//! bytes (sha256) and dimensions (PNG IHDR / JPEG SOF, no pixel decoding)
-//! it derives the Kimi resize grid and the layout identity
-//! `pad = 1_000_000 + int(sha256(b"sglang-kimi-image-layout-v1\0" + config
-//! JSON (sorted keys) + sha256(bytes) + ":vit_h:vit_w")[-16 hex:]) % 2^30`,
-//! and returns the engine's radix view of the prompt (each placeholder ->
-//! `num_tokens` copies of its pad value).
+//! `engine/decoupled_engine/image_layout.py`, Kimi and Qwen3.5 branches): from
+//! each image's file bytes (sha256) and dimensions (PNG IHDR / JPEG SOF, no
+//! pixel decoding) it derives the image's grid and the layout identity
+//! `pad = 1_000_000 + int(sha256(prefix + config JSON (sorted keys) +
+//! sha256(bytes) + ":vit_h:vit_w")[-16 hex:]) % 2^30`, and returns the
+//! engine's radix view of the prompt (each placeholder -> `num_tokens`
+//! copies of its pad value). The grid is Kimi's MoonViT resize
+//! (`layout_type` `kimi_k25`, prefix `sglang-kimi-image-layout-v1\0`) or the
+//! Qwen2-VL `smart_resize` of Qwen3.5 (`qwen3_5`, prefix
+//! `sglang-qwen3_5-image-layout-v1\0`: both sides multiples of `patch_size *
+//! merge_size`, pixels in `[min_pixels, max_pixels]`, one token per
+//! `merge_size x merge_size` patches).
 //!
 //! The engine uses these pad values only when the request carries
 //! `prepared_image_layout` (otherwise it hashes the processed pixel tensor,
@@ -47,10 +52,47 @@ const KIMI_FIELDS: [&str; 9] = [
     "image_mean",
     "image_std",
 ];
+const QWEN_FIELDS: [&str; 9] = [
+    "layout_type",
+    "image_token_id",
+    "patch_size",
+    "merge_size",
+    "temporal_patch_size",
+    "min_pixels",
+    "max_pixels",
+    "image_mean",
+    "image_std",
+];
 const MM_PAD_SHIFT_VALUE: u64 = 1_000_000;
-const IDENTITY_PREFIX: &[u8] = b"sglang-kimi-image-layout-v1\0";
+const KIMI_IDENTITY_PREFIX: &[u8] = b"sglang-kimi-image-layout-v1\0";
+const QWEN_IDENTITY_PREFIX: &[u8] = b"sglang-qwen3_5-image-layout-v1\0";
+/// Qwen2-VL `smart_resize` refuses images whose long side exceeds 200 times the short side.
+const QWEN_MAX_ASPECT_RATIO: f64 = 200.0;
+/// Pillow's decompression-bomb limit (`2 * Image.MAX_IMAGE_PIXELS`): the frontend
+/// answers 413 and the engine fails to open a larger image. Below it every pixel
+/// count is exact in an f64, as the Python arithmetic needs.
+pub const MAX_IMAGE_PIXELS: u64 = 2 * 89_478_485;
 
-/// The engine's Kimi image configuration (`image_config(...)` of
+/// The resize rule of a layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Grid {
+    /// Kimi K2.5/K2.6 (MoonViT): `kimi_resize_config`.
+    Kimi {
+        patch_size: u64,
+        merge_kernel_size: u64,
+        in_patch_limit: u64,
+        patch_limit_on_one_side: u64,
+    },
+    /// Qwen3.5: Qwen2-VL `smart_resize` (`qwen_image_grid`).
+    Qwen {
+        patch_size: u64,
+        merge_size: u64,
+        min_pixels: u64,
+        max_pixels: u64,
+    },
+}
+
+/// The engine's image configuration (`image_config(...)` of
 /// `decoupled_engine/image_layout.py`), validated, plus its canonical JSON bytes.
 #[derive(Debug, Clone)]
 pub struct ImageLayoutConfig {
@@ -59,10 +101,7 @@ pub struct ImageLayoutConfig {
     /// `json.dumps(config, sort_keys=True, separators=(",", ":"))`.
     canonical: Vec<u8>,
     pub image_token_id: u32,
-    patch_size: u64,
-    merge_kernel_size: u64,
-    in_patch_limit: u64,
-    patch_limit_on_one_side: u64,
+    grid: Grid,
 }
 
 /// Why a request was left unexpanded (also the metric label).
@@ -76,6 +115,8 @@ pub enum Skip {
     UnknownFormat,
     /// Placeholder count differs from the image count.
     CountMismatch,
+    /// An image the engine's resize refuses (Qwen3.5: aspect ratio above 200).
+    Refused,
     /// A body-provided `prepared_image_layout` that differs from ours.
     LayoutMismatch,
     /// The expanded prompt would not fit in u32 ids / memory bounds.
@@ -89,6 +130,7 @@ impl Skip {
             Skip::BadBase64 => "skip_bad_base64",
             Skip::UnknownFormat => "skip_unknown_format",
             Skip::CountMismatch => "skip_count_mismatch",
+            Skip::Refused => "skip_refused_image",
             Skip::LayoutMismatch => "skip_layout_mismatch",
             Skip::TooLarge => "skip_too_large",
         }
@@ -103,7 +145,7 @@ pub struct ImageInfo {
     pub sha256: [u8; 32],
 }
 
-/// The per-image result of the Kimi resize + identity.
+/// The per-image result of the resize + identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageTokens {
     pub num_tokens: u64,
@@ -125,24 +167,30 @@ pub struct Prepared {
 }
 
 impl ImageLayoutConfig {
-    /// Validate a Kimi configuration object exactly as
+    /// Validate a configuration object exactly as
     /// `image_layout.image_config(config, config["image_token_id"])`
-    /// does for a dict without a processor config.
+    /// does for a dict without a processor config: the frozen fields of a
+    /// `kimi_k25` or `qwen3_5` layout.
     pub fn from_value(config: Value) -> anyhow::Result<Self> {
         let obj = config
             .as_object()
             .ok_or_else(|| anyhow::anyhow!("image layout config must be a JSON object"))?;
+        let layout_type = obj.get("layout_type").and_then(Value::as_str);
+        let fields: &[&str] = match layout_type {
+            Some("kimi_k25") => &KIMI_FIELDS,
+            Some("qwen3_5") => &QWEN_FIELDS,
+            _ => anyhow::bail!(
+                "image layout config: layout_type must be \"kimi_k25\" or \"qwen3_5\""
+            ),
+        };
         let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
         keys.sort_unstable();
-        let mut want = KIMI_FIELDS.to_vec();
+        let mut want = fields.to_vec();
         want.sort_unstable();
         if keys != want {
             anyhow::bail!(
-                "image layout config must have exactly the Kimi fields {want:?}, got {keys:?}"
+                "image layout config must have exactly the fields {want:?}, got {keys:?}"
             );
-        }
-        if obj.get("layout_type").and_then(Value::as_str) != Some("kimi_k25") {
-            anyhow::bail!("image layout config: only layout_type \"kimi_k25\" is supported");
         }
         let positive = |key: &str| -> anyhow::Result<u64> {
             match obj.get(key).and_then(Value::as_u64) {
@@ -151,15 +199,32 @@ impl ImageLayoutConfig {
             }
         };
         let image_token_id = positive("image_token_id")?;
-        let patch_size = positive("patch_size")?;
-        let merge_kernel_size = positive("merge_kernel_size")?;
-        let in_patch_limit = positive("in_patch_limit")?;
-        let patch_limit_on_one_side = positive("patch_limit_on_one_side")?;
-        if !obj["fixed_output_tokens"].is_null() {
-            anyhow::bail!(
-                "image layout config: fixed_output_tokens must be null (variable MoonViT output)"
-            );
-        }
+        let grid = if layout_type == Some("kimi_k25") {
+            let grid = Grid::Kimi {
+                patch_size: positive("patch_size")?,
+                merge_kernel_size: positive("merge_kernel_size")?,
+                in_patch_limit: positive("in_patch_limit")?,
+                patch_limit_on_one_side: positive("patch_limit_on_one_side")?,
+            };
+            if !obj["fixed_output_tokens"].is_null() {
+                anyhow::bail!(
+                    "image layout config: fixed_output_tokens must be null (variable MoonViT output)"
+                );
+            }
+            grid
+        } else {
+            positive("temporal_patch_size")?;
+            let (min_pixels, max_pixels) = (positive("min_pixels")?, positive("max_pixels")?);
+            if min_pixels > max_pixels {
+                anyhow::bail!("image layout config: min_pixels exceeds max_pixels");
+            }
+            Grid::Qwen {
+                patch_size: positive("patch_size")?,
+                merge_size: positive("merge_size")?,
+                min_pixels,
+                max_pixels,
+            }
+        };
         for key in ["image_mean", "image_std"] {
             let ok = obj[key].as_array().is_some_and(|a| {
                 a.len() == 3
@@ -179,10 +244,7 @@ impl ImageLayoutConfig {
             config,
             canonical,
             image_token_id,
-            patch_size,
-            merge_kernel_size,
-            in_patch_limit,
-            patch_limit_on_one_side,
+            grid,
         })
     }
 
@@ -199,35 +261,64 @@ impl ImageLayoutConfig {
         std::str::from_utf8(&self.canonical).unwrap_or("")
     }
 
-    /// `kimi_resize_config` + the identity of `expand_image_layout`.
-    pub fn image_tokens(&self, info: &ImageInfo) -> ImageTokens {
+    /// The image's grid (`kimi_resize_config` or `qwen_image_grid`) + the
+    /// identity of `expand_image_layout`.
+    pub fn image_tokens(&self, info: &ImageInfo) -> Result<ImageTokens, Skip> {
         let (w0, h0) = (u64::from(info.width), u64::from(info.height));
-        let p = self.patch_size;
-        let limit = self.patch_limit_on_one_side;
-        // Python: max(1.0, width // p) * max(1.0, height // p) (exact ints < 2^53).
-        let pw = ((w0 / p).max(1)) as f64;
-        let ph = ((h0 / p).max(1)) as f64;
-        let mut scale = 1.0_f64;
-        for c in [
-            (self.in_patch_limit as f64 / (pw * ph)).sqrt(),
-            (limit * p) as f64 / w0 as f64,
-            (limit * p) as f64 / h0 as f64,
-        ] {
-            if c < scale {
-                scale = c;
+        let (num_tokens, vit_h, vit_w, prefix) = match self.grid {
+            Grid::Kimi {
+                patch_size,
+                merge_kernel_size,
+                in_patch_limit,
+                patch_limit_on_one_side,
+            } => {
+                let (p, limit) = (patch_size, patch_limit_on_one_side);
+                // Python: max(1.0, width // p) * max(1.0, height // p) (exact ints < 2^53).
+                let pw = ((w0 / p).max(1)) as f64;
+                let ph = ((h0 / p).max(1)) as f64;
+                let mut scale = 1.0_f64;
+                for c in [
+                    (in_patch_limit as f64 / (pw * ph)).sqrt(),
+                    (limit * p) as f64 / w0 as f64,
+                    (limit * p) as f64 / h0 as f64,
+                ] {
+                    if c < scale {
+                        scale = c;
+                    }
+                }
+                // int(width * scale): truncation toward zero of a nonnegative float.
+                let w = ((w0 as f64 * scale) as u64).max(1).min(limit * p);
+                let h = ((h0 as f64 * scale) as u64).max(1).min(limit * p);
+                let factor = p * merge_kernel_size;
+                let pad_w = (factor - w % factor) % factor;
+                let pad_h = (factor - h % factor) % factor;
+                let num_tokens = ((h + pad_h) / factor) * ((w + pad_w) / factor);
+                (
+                    num_tokens,
+                    (h + pad_h) / p,
+                    (w + pad_w) / p,
+                    KIMI_IDENTITY_PREFIX,
+                )
             }
-        }
-        // int(width * scale): truncation toward zero of a nonnegative float.
-        let w = ((w0 as f64 * scale) as u64).max(1).min(limit * p);
-        let h = ((h0 as f64 * scale) as u64).max(1).min(limit * p);
-        let factor = p * self.merge_kernel_size;
-        let pad_w = (factor - w % factor) % factor;
-        let pad_h = (factor - h % factor) % factor;
-        let num_tokens = ((h + pad_h) / factor) * ((w + pad_w) / factor);
-        let vit_h = (h + pad_h) / p;
-        let vit_w = (w + pad_w) / p;
+            Grid::Qwen {
+                patch_size,
+                merge_size,
+                min_pixels,
+                max_pixels,
+            } => {
+                if w0 * h0 > MAX_IMAGE_PIXELS {
+                    return Err(Skip::TooLarge);
+                }
+                let factor = patch_size * merge_size;
+                let (h, w) = qwen_smart_resize(h0, w0, factor, min_pixels, max_pixels)
+                    .ok_or(Skip::Refused)?;
+                let (vit_h, vit_w) = (h / patch_size, w / patch_size);
+                let num_tokens = (vit_h / merge_size) * (vit_w / merge_size);
+                (num_tokens, vit_h, vit_w, QWEN_IDENTITY_PREFIX)
+            }
+        };
         let mut hasher = Sha256::new();
-        hasher.update(IDENTITY_PREFIX);
+        hasher.update(prefix);
         hasher.update(&self.canonical);
         hasher.update(info.sha256);
         hasher.update(format!(":{vit_h}:{vit_w}").as_bytes());
@@ -237,12 +328,12 @@ impl ImageLayoutConfig {
         tail.copy_from_slice(&digest[24..32]);
         let identity = u64::from_be_bytes(tail);
         let pad_value = (MM_PAD_SHIFT_VALUE + identity % (1u64 << 30)) as u32;
-        ImageTokens {
+        Ok(ImageTokens {
             num_tokens,
             pad_value,
             vit_h,
             vit_w,
-        }
+        })
     }
 
     /// The `prepared_image_layout` object for these images.
@@ -264,7 +355,10 @@ impl ImageLayoutConfig {
         if placeholders != images.len() || images.is_empty() {
             return Err(Skip::CountMismatch);
         }
-        let tokens: Vec<ImageTokens> = images.iter().map(|i| self.image_tokens(i)).collect();
+        let tokens: Vec<ImageTokens> = images
+            .iter()
+            .map(|i| self.image_tokens(i))
+            .collect::<Result<_, _>>()?;
         let image_tokens: u64 = tokens.iter().map(|t| t.num_tokens).sum();
         let total = (prompt.len() - placeholders) as u64 + image_tokens;
         // The engine's context limit is 262,144; anything near u32 is garbage.
@@ -355,6 +449,36 @@ impl ImageLayoutConfig {
             })
             .collect()
     }
+}
+
+/// Qwen2-VL `smart_resize` (`qwen_smart_resize` of image_layout.py, the
+/// transformers 5.19 processor's), in the same f64 operations as Python:
+/// `(resized_height, resized_width)`, or `None` when the aspect ratio exceeds
+/// 200. Needs `height * width <= MAX_IMAGE_PIXELS` (exact in f64).
+fn qwen_smart_resize(
+    height: u64,
+    width: u64,
+    factor: u64,
+    min_pixels: u64,
+    max_pixels: u64,
+) -> Option<(u64, u64)> {
+    let (h, w, f) = (height as f64, width as f64, factor as f64);
+    if h.max(w) / h.min(w) > QWEN_MAX_ASPECT_RATIO {
+        return None;
+    }
+    // Python round(): half to even.
+    let mut h_bar = (h / f).round_ties_even() as u64 * factor;
+    let mut w_bar = (w / f).round_ties_even() as u64 * factor;
+    if h_bar * w_bar > max_pixels {
+        let beta = ((height * width) as f64 / max_pixels as f64).sqrt();
+        h_bar = factor.max((h / beta / f).floor() as u64 * factor);
+        w_bar = factor.max((w / beta / f).floor() as u64 * factor);
+    } else if h_bar * w_bar < min_pixels {
+        let beta = (min_pixels as f64 / (height * width) as f64).sqrt();
+        h_bar = (h * beta / f).ceil() as u64 * factor;
+        w_bar = (w * beta / f).ceil() as u64 * factor;
+    }
+    Some((h_bar, w_bar))
 }
 
 /// `prepare_image_layout` for one data URI: header check, strict base64,
@@ -639,7 +763,8 @@ static NO_IMAGES: AtomicU64 = AtomicU64::new(0);
 static IMAGES: AtomicU64 = AtomicU64::new(0);
 static IMAGE_TOKENS: AtomicU64 = AtomicU64::new(0);
 static PREPARE_MICROS: AtomicU64 = AtomicU64::new(0);
-static SKIPS: [AtomicU64; 6] = [
+static SKIPS: [AtomicU64; 7] = [
+    AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
@@ -647,11 +772,12 @@ static SKIPS: [AtomicU64; 6] = [
     AtomicU64::new(0),
     AtomicU64::new(0),
 ];
-const SKIP_ORDER: [Skip; 6] = [
+const SKIP_ORDER: [Skip; 7] = [
     Skip::NotDataUris,
     Skip::BadBase64,
     Skip::UnknownFormat,
     Skip::CountMismatch,
+    Skip::Refused,
     Skip::LayoutMismatch,
     Skip::TooLarge,
 ];
@@ -752,7 +878,7 @@ mod tests {
             assert_eq!(info.width as u64, img["width"].as_u64().unwrap());
             assert_eq!(info.height as u64, img["height"].as_u64().unwrap());
             assert_eq!(hex(&info.sha256), img["sha256"].as_str().unwrap());
-            let t = c.image_tokens(&info);
+            let t = c.image_tokens(&info).unwrap();
             assert_eq!(t.num_tokens, want["num_tokens"].as_u64().unwrap(), "{img}");
             assert_eq!(
                 t.pad_value as u64,
@@ -915,6 +1041,169 @@ mod tests {
         let mut bad = list.clone();
         bad[7] = Value::String("data:image/png;base64,@@@@".into());
         assert_eq!(image_infos(&bad).unwrap_err(), Skip::BadBase64);
+    }
+
+    fn qwen_golden() -> Value {
+        serde_json::from_str(include_str!(
+            "../tests/fixtures/qwen3_5_image_layout_golden.json"
+        ))
+        .unwrap()
+    }
+
+    fn qwen_cfg() -> ImageLayoutConfig {
+        ImageLayoutConfig::from_value(qwen_golden()["config"].clone()).unwrap()
+    }
+
+    #[test]
+    fn qwen_canonical_config_matches_python_json_dumps() {
+        let g = qwen_golden();
+        assert_eq!(
+            qwen_cfg().canonical_json(),
+            g["config_canonical"].as_str().unwrap()
+        );
+        assert_eq!(qwen_cfg().image_token_id, 248_056);
+    }
+
+    #[test]
+    fn qwen_image_tokens_match_the_python_layout_module() {
+        let g = qwen_golden();
+        let c = qwen_cfg();
+        for (img, want) in g["images"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(g["per_image"].as_array().unwrap())
+        {
+            let info = image_info_from_data_uri(img["data_uri"].as_str().unwrap()).unwrap();
+            assert_eq!(info.width as u64, img["width"].as_u64().unwrap());
+            assert_eq!(info.height as u64, img["height"].as_u64().unwrap());
+            assert_eq!(hex(&info.sha256), img["sha256"].as_str().unwrap());
+            let t = c.image_tokens(&info).unwrap();
+            assert_eq!(t.num_tokens, want["num_tokens"].as_u64().unwrap(), "{img}");
+            assert_eq!(t.pad_value as u64, want["pad_value"].as_u64().unwrap());
+            assert_eq!(
+                (t.vit_h, t.vit_w),
+                (
+                    want["vit_h"].as_u64().unwrap(),
+                    want["vit_w"].as_u64().unwrap()
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn qwen_grids_match_the_python_resize_on_many_sizes() {
+        // Random sizes up to 6000 x 6000 plus edges: round half to even, scaling up to
+        // min_pixels and down to max_pixels, aspect ratio 200 accepted and above refused.
+        let g = qwen_golden();
+        let c = qwen_cfg();
+        let sha256 = parse_sha256_hex(g["fixed_sha256"].as_str().unwrap()).unwrap();
+        let sizes = g["sizes"].as_array().unwrap();
+        assert!(sizes.len() > 400);
+        for want in sizes {
+            let info = ImageInfo {
+                width: want["width"].as_u64().unwrap() as u32,
+                height: want["height"].as_u64().unwrap() as u32,
+                sha256,
+            };
+            let got = c.image_tokens(&info);
+            if want.get("refused").is_some() {
+                assert_eq!(got, Err(Skip::Refused), "{want}");
+                continue;
+            }
+            let t = got.unwrap();
+            assert_eq!(t.num_tokens, want["num_tokens"].as_u64().unwrap(), "{want}");
+            assert_eq!(
+                (t.vit_h, t.vit_w),
+                (
+                    want["vit_h"].as_u64().unwrap(),
+                    want["vit_w"].as_u64().unwrap()
+                ),
+                "{want}"
+            );
+            assert_eq!(
+                t.pad_value as u64,
+                want["pad_value"].as_u64().unwrap(),
+                "{want}"
+            );
+        }
+    }
+
+    #[test]
+    fn qwen_prepare_expands_and_injects_the_python_layout() {
+        let g = qwen_golden();
+        let c = qwen_cfg();
+        let prompt: Vec<u32> = serde_json::from_value(g["prompt"].clone()).unwrap();
+        let uris: Vec<Value> = g["images"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["data_uri"].clone())
+            .collect();
+        let body = serde_json::json!({"model": "m", "prompt": prompt, "image_data": uris});
+        let p = c.prepare(&body, &prompt).unwrap().unwrap();
+        assert_eq!(p.ids.len() as u64, g["expanded_len"].as_u64().unwrap());
+        assert_eq!(
+            p.ids[..4],
+            g["cached_head"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap() as u32)
+                .collect::<Vec<_>>()[..]
+        );
+        let py = serde_json::to_string(&p.ids).unwrap().replace(',', ", ");
+        assert_eq!(
+            hex(&Sha256::digest(py.as_bytes())),
+            g["cached_sha256"].as_str().unwrap()
+        );
+        assert_eq!(p.inject.unwrap(), g["layout"]);
+        assert_eq!(p.images, 6);
+    }
+
+    #[test]
+    fn qwen_refused_or_oversized_images_skip_the_request() {
+        let c = qwen_cfg();
+        let sha256 = [7u8; 32];
+        let wide = ImageInfo {
+            width: 4000,
+            height: 19,
+            sha256,
+        };
+        assert_eq!(c.image_tokens(&wide), Err(Skip::Refused));
+        let bomb = ImageInfo {
+            width: 20_000,
+            height: 20_000,
+            sha256,
+        };
+        assert_eq!(c.image_tokens(&bomb), Err(Skip::TooLarge));
+        let prompt = vec![1, c.image_token_id, 2];
+        assert_eq!(c.expand(&prompt, &[wide]).unwrap_err(), Skip::Refused);
+    }
+
+    #[test]
+    fn qwen_config_validation_refuses_other_shapes() {
+        let base = qwen_golden()["config"].clone();
+        for (key, value) in [
+            ("patch_size", serde_json::json!(16.0)),
+            ("merge_size", serde_json::json!(0)),
+            ("temporal_patch_size", serde_json::json!(-2)),
+            ("min_pixels", serde_json::json!(1u64 << 40)),
+            ("image_std", serde_json::json!([0.5, 0.0, 0.5])),
+            ("image_mean", serde_json::json!([0.5, 0.5])),
+            ("layout_type", serde_json::json!("qwen3_6")),
+        ] {
+            let mut v = base.clone();
+            v[key] = value;
+            assert!(ImageLayoutConfig::from_value(v).is_err(), "{key}");
+        }
+        let mut extra = base.clone();
+        extra["resample"] = serde_json::json!(3);
+        assert!(ImageLayoutConfig::from_value(extra).is_err());
+        // A Kimi field set under the Qwen layout type is not a Qwen layout.
+        let mut kimi = golden()["config"].clone();
+        kimi["layout_type"] = serde_json::json!("qwen3_5");
+        assert!(ImageLayoutConfig::from_value(kimi).is_err());
     }
 
     #[test]

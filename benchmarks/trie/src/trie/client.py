@@ -1,9 +1,7 @@
 import asyncio
-import base64
 import copy
 import json
 import math
-import mimetypes
 import os
 import random
 import re
@@ -35,7 +33,7 @@ from openai.types import Completion, CompletionChoice
 from openai.types.completion_usage import CompletionUsage
 from rich.live import Live
 
-from trie.actual_output_context import ActualOutputContext
+from trie.actual_output_context import context_for_trace
 from trie.blocks import BlockTokens, pool_from_tokenizer
 from trie.benchmark_boundary import (
     BenchmarkBoundary,
@@ -44,11 +42,14 @@ from trie.benchmark_boundary import (
     cancel_workloads,
 )
 from trie.client_lifecycle import (
+    current_robot,
     ClientLifecycleRequest,
     ClientLifecycleWriter,
     RequestTiming,
 )
 from trie.dependencies import DependencyState, replay_events
+from trie.image_variants import CopyImages
+from trie.native_generate import NativeGenerate
 from trie.initial_prefill import InitialPrefillReadiness, InitialSlot
 from trie.phased_workload import (
     PhaseEnded, Schedule, Slot, check_phase, current_slot, phase_events, phase_wait, shared_clock,
@@ -379,6 +380,21 @@ class _InflightGauge:
         }
 
 
+def validated_sampling(temperature: float, top_p: float, top_k: int) -> dict[str, float | int]:
+    """Strict replay's sampling parameters, as sent: temperature, top_p and top_k (-1 = all)."""
+    if not math.isfinite(temperature) or temperature < 0:
+        raise ValueError("temperature must be finite and nonnegative")
+    if not math.isfinite(top_p) or not 0 < top_p <= 1:
+        raise ValueError("top_p must be in (0, 1]")
+    if type(top_k) is not int or (top_k != -1 and top_k < 1):
+        raise ValueError("top_k must be -1 (all tokens) or a positive integer")
+    return {"temperature": float(temperature), "top_p": float(top_p), "top_k": top_k}
+
+
+def is_greedy(sampling: dict[str, float | int]) -> bool:
+    return sampling["temperature"] == 0 or sampling["top_k"] == 1
+
+
 def _stationary_cut(workload: ReplayTrace | ReplayTask, draw: float) -> float:
     """Cut time placed uniformly in the workload's recorded span."""
     generates = list(iter_generates(workload))
@@ -402,6 +418,15 @@ class Client:
     _stream_interval: int = 1
     _replay_output_mode: str = "forced"
     _replay_context_mode: str = "recorded"
+    # Sampling of strict replay requests; greedy unless configured.
+    _sampling: dict[str, float | int] = {"temperature": 0.0, "top_p": 1.0, "top_k": 1}
+    # Copy k > 0 of a workload sends its own version of every image (trie.image_variants);
+    # copy index = replay cycle * stride + offset, so several client processes number copies apart.
+    _image_copy_variants: bool = False
+    _image_copy_stride: int = 1
+    _image_copy_offset: int = 0
+    # transport=sglang_generate: requests go to SGLang's native /generate (trie.native_generate).
+    _native: NativeGenerate | None = None
     _tokenizer_block_pool = None  # the vocabulary pool for block traces without their own
     _migration_limit: int = 0
     # Class-level default so duck-typed test doubles that skip __init__ still
@@ -427,10 +452,31 @@ class Client:
         replay_output_mode: Literal["forced", "model"] = "forced",
         replay_context_mode: Literal["recorded", "actual_output"] = "recorded",
         migration_limit: int = 0,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        top_k: int = 1,
+        image_copy_variants: bool = False,
+        image_copy_stride: int = 1,
+        image_copy_offset: int = 0,
+        transport: Literal["openai", "sglang_generate"] = "openai",
     ) -> None:
         if replay_output_mode not in ("forced", "model"):
             raise ValueError("replay_output_mode must be forced or model")
         self._replay_output_mode = replay_output_mode
+        self._sampling = validated_sampling(temperature, top_p, top_k)
+        if replay_output_mode == "forced" and not is_greedy(self._sampling):
+            raise ValueError("sampling other than greedy requires replay_output_mode=model")
+        if type(image_copy_stride) is not int or image_copy_stride < 1:
+            raise ValueError("image_copy_stride must be a positive integer")
+        if type(image_copy_offset) is not int or not 0 <= image_copy_offset < image_copy_stride:
+            raise ValueError("image_copy_offset must be in [0, image_copy_stride)")
+        self._image_copy_variants = bool(image_copy_variants)
+        self._image_copy_stride = image_copy_stride
+        self._image_copy_offset = image_copy_offset
+        if transport not in ("openai", "sglang_generate"):
+            raise ValueError("transport must be openai or sglang_generate")
+        if transport == "sglang_generate" and strict_replay_openai_fast_path:
+            raise ValueError("strict_replay_openai_fast_path applies to the OpenAI transport")
         if replay_context_mode not in ("recorded", "actual_output"):
             raise ValueError("replay_context_mode must be recorded or actual_output")
         if replay_context_mode == "actual_output" and replay_output_mode != "model":
@@ -486,6 +532,11 @@ class Client:
         self._strict_replay_output_ids: dict[int, list[int]] = {}
         self._lifecycle_writer = lifecycle_writer
         self._stream_interval = stream_interval
+        self._native = (
+            NativeGenerate(endpoint, timeout=timeout, before_send=self._before_http_send)
+            if transport == "sglang_generate"
+            else None
+        )
 
     def _check_benchmark_admission(self, stage: str):
         boundary = getattr(self, "_benchmark_boundary", None)
@@ -495,6 +546,8 @@ class Client:
         self._check_benchmark_admission("http_send")
 
     async def _create_completion(self, request_kwargs: dict[str, Any]) -> Any:
+        if self._native is not None:
+            return await self._native.create(request_kwargs)
         if not self._strict_replay_openai_fast_path:
             return await self._client.completions.create(**request_kwargs)
 
@@ -680,8 +733,9 @@ class Client:
         if return_token_ids:
             extra_body["return_token_ids"] = True
             extra_body["return_cached_tokens_details"] = True
+        # Strict replay's sampling: greedy unless the client was given other parameters.
         if deterministic_sampling:
-            extra_body["top_k"] = 1
+            extra_body["top_k"] = self._sampling["top_k"]
         if forced_output_token_ids is not None:
             extra_body["forced_output_token_ids"] = list(forced_output_token_ids)
         if cache_salt is not None:
@@ -696,7 +750,8 @@ class Client:
             )
         request_kwargs: dict[str, object] = {}
         if deterministic_sampling:
-            request_kwargs.update(temperature=0.0, top_p=1.0)
+            request_kwargs.update(temperature=self._sampling["temperature"],
+                                  top_p=self._sampling["top_p"])
         if routing_key is not None:
             request_kwargs["extra_headers"] = {"X-SMG-Routing-Key": routing_key}
         stream = await self._create_completion_with_connect_retry(
@@ -921,7 +976,7 @@ class Client:
             extra_body["return_token_ids"] = True
             extra_body["return_cached_tokens_details"] = True
         if deterministic_sampling:
-            extra_body["top_k"] = 1
+            extra_body["top_k"] = self._sampling["top_k"]
         if forced_output_token_ids is not None:
             extra_body["forced_output_token_ids"] = list(forced_output_token_ids)
         if cache_salt is not None:
@@ -943,7 +998,8 @@ class Client:
             )
         request_kwargs: dict[str, object] = {}
         if deterministic_sampling:
-            request_kwargs.update(temperature=0.0, top_p=1.0)
+            request_kwargs.update(temperature=self._sampling["temperature"],
+                                  top_p=self._sampling["top_p"])
         if routing_key is not None:
             request_kwargs["extra_headers"] = {"X-SMG-Routing-Key": routing_key}
         request_start = time.perf_counter()
@@ -1414,9 +1470,15 @@ class Client:
         messages = copy.deepcopy(trace.initial_messages)
         previous_actual_ids: list[int] | None = None
         actual_context = (
-            ActualOutputContext()
+            context_for_trace(trace.metadata)
             if self._replay_context_mode == "actual_output"
             else None
+        )
+        # What the context reported about the current turn's splice and output.
+        context_attrs: dict[str, object] = {}
+        copy_images = CopyImages(
+            trace.metadata.get("image_root", "."),
+            self._image_copy(replay_cycle_id),
         )
         request_index = 0
         active_lifecycle_request: ClientLifecycleRequest | None = None
@@ -1537,6 +1599,7 @@ class Client:
                             strict_replay=strict_replay,
                             trajectory_prefix_ids=trajectory_prefix_ids,
                             messages=warm_messages,
+                            images=copy_images,
                         )
                         if initial_prefill_slot is not None:
                             initial_prefill_slot.completed(trace.trace_id)
@@ -1597,13 +1660,18 @@ class Client:
                             "actual-output replay context"
                         ).encode(prompt)
                     context_source_ids = list(prompt)
-                    prompt, _ = actual_context.prepare(context_source_ids)
+                    prompt, prepared_attrs = actual_context.prepare(context_source_ids)
+                    context_attrs = {
+                        key: prepared_attrs[key]
+                        for key in ("actual_output_substituted_tokens", "actual_output_end_appended")
+                        if key in prepared_attrs
+                    }
                 # Validate the source first; prefix only the wire prompt. The same
                 # prefix survives every turn, compaction and child-agent request.
                 if trajectory_prefix_ids:
                     prompt[:0] = trajectory_prefix_ids
                 image_data, expected_prompt, cache_prompt = await self._prepare_replay_images(
-                    trace, event, prompt
+                    trace, event, prompt, copy_images
                 )
                 forced_output_token_ids = (
                     self._strict_replay_output_ids[id(event)]
@@ -1632,6 +1700,7 @@ class Client:
                         cycle_id=replay_cycle_id,
                         event_index=position,
                         routing_key=routing_key,
+                        instance=self._replay_instance(replay_cycle_id),
                     )
                     if lifecycle_writer is not None
                     else None
@@ -1722,7 +1791,7 @@ class Client:
                     self._inflight.exit()
                     if request_acquired:
                         request_semaphore.release()
-                prompt_token_ids = generation.prompt_token_ids
+                prompt_token_ids = self._echoed_prompt(generation, expected_prompt)
                 generated_token_ids = generation.generated_token_ids
                 if prompt_token_ids is None:
                     raise ValueError(
@@ -1804,11 +1873,11 @@ class Client:
                         recorded_output = block_tokens.tokens(
                             event.recorded_output_block_runs, event.max_tokens
                         )
-                    actual_context.commit(
+                    context_attrs.update(actual_context.commit(
                         context_source_ids, generated_token_ids,
                         recorded_output=recorded_output,
                         rid=lifecycle_request.rid if lifecycle_request is not None else None,
-                    )
+                    ) or {})
                 if prefix_registry is not None:
                     prefix_registry.insert(previous_actual_ids)
                 if context_source == "recorded":
@@ -1848,6 +1917,7 @@ class Client:
                         "client_prefix_tokens": client_prefix,
                         "block_aligned_prefix_tokens": block_prefix,
                         **prefix_attrs,
+                        **context_attrs,
                     }
                     if trajectory_prefix_ids:
                         complete_attrs["source_prompt_tokens"] = (
@@ -1981,35 +2051,58 @@ class Client:
             raise
         refresh()
 
+    def _echoed_prompt(self, generation: GenerationResult, expected: Prompt) -> list[int] | None:
+        """The prompt IDs the server processed: its echo; from a /generate server that echoes
+        none, the expected prompt once the server's prompt length equals the expected one."""
+        if generation.prompt_token_ids is not None or self._native is None:
+            return generation.prompt_token_ids
+        if not isinstance(expected, list) or generation.prompt_tokens != len(expected):
+            raise ValueError(
+                "server prompt length differs from the expected prompt: "
+                f"{generation.prompt_tokens} tokens"
+            )
+        return list(expected)
+
+    def _copy_number(self, replay_cycle_id: int) -> int:
+        """This replay's copy number over all client processes: cycle * stride + offset."""
+        return replay_cycle_id * self._image_copy_stride + self._image_copy_offset
+
+    def _replay_instance(self, replay_cycle_id: int) -> str:
+        """What sets this replay's request IDs apart from other processes' replays of the same
+        trace and cycle: its copy number and the client's seed."""
+        return f"copy={self._copy_number(replay_cycle_id)}:seed={getattr(self, '_seed', None)}"
+
+    def _image_copy(self, replay_cycle_id: int) -> int:
+        """The copy index whose image versions a trace run sends (0: the recorded images)."""
+        if not self._image_copy_variants:
+            return 0
+        return self._copy_number(replay_cycle_id)
+
     @staticmethod
     async def _prepare_replay_images(
-        trace: ReplayTrace, event: Generate, prompt: Prompt
+        trace: ReplayTrace, event: Generate, prompt: Prompt, images: CopyImages | None = None
     ) -> tuple[list[str] | None, Prompt, Prompt]:
         """Load images on the client and derive expanded and cache IDs for replay.
 
         Only data URIs leave the client. Image file paths are never sent to workers.
+        ``images`` holds one workload copy's images (default: the recorded files, unshared).
         """
         if event.recorded_image_data is None:
             return None, prompt, prompt
         if not isinstance(prompt, list) or not isinstance(trace.metadata.get("image_config"), dict):
             raise ValueError("image replay requires prompt token IDs and metadata.image_config")
+        if images is None:
+            images = CopyImages(trace.metadata.get("image_root", "."))
+        config = trace.metadata["image_config"]
 
         def prepare():
             from trie.engine_files import image_layout
 
-            prepare_image_layout = image_layout().prepare_image_layout
-
-            root = Path(trace.metadata.get("image_root", "."))
-            images = []
-            for source in event.recorded_image_data:
-                if source.startswith("data:"):
-                    images.append(source)
-                else:
-                    path = root / source
-                    mime = mimetypes.guess_type(path)[0] or "image/png"
-                    images.append(f"data:{mime};base64," + base64.b64encode(path.read_bytes()).decode("ascii"))
-            _, expanded, cached, _ = prepare_image_layout(prompt, images, trace.metadata["image_config"])
-            return images, expanded, cached
+            uris, infos = images.load(event.recorded_image_data)
+            # The layout the engine derives from the uploaded bytes: size and SHA-256 per image.
+            layout = {"version": 1, "config": config, "images": infos}
+            expanded, cached, _ = image_layout().expand_image_layout(prompt, layout, config)
+            return uris, expanded, cached
 
         return await asyncio.to_thread(prepare)
 
@@ -2059,6 +2152,7 @@ class Client:
         block_tokens: BlockTokens | None,
         trajectory_prefix_ids: tuple[int, ...] = (),
         messages: list[dict[str, Any]] | None = None,
+        images: CopyImages | None = None,
     ) -> list[int]:
         """Prefill a skipped turn's prompt with one output token; not a measured request.
 
@@ -2093,7 +2187,7 @@ class Client:
         if trajectory_prefix_ids:
             prompt[:0] = trajectory_prefix_ids
         image_data, expected_prompt, cache_prompt = await self._prepare_replay_images(
-            trace, event, prompt
+            trace, event, prompt, images
         )
         forced = None
         if self._replay_output_mode == "forced":
@@ -2109,6 +2203,7 @@ class Client:
                 cycle_id=replay_cycle_id,
                 event_index=position,
                 routing_key=routing_key,
+                instance=self._replay_instance(replay_cycle_id),
             )
             if lifecycle_writer is not None
             else None
@@ -2170,7 +2265,7 @@ class Client:
                 if acquired:
                     request_semaphore.release()
                     acquired = False
-            if generation.prompt_token_ids != expected_prompt:
+            if self._echoed_prompt(generation, expected_prompt) != expected_prompt:
                 raise ValueError(
                     f"server prompt token IDs differ from warmup: trace={trace.trace_id!r}"
                 )
@@ -2691,7 +2786,17 @@ class Client:
                 )
                 next_duration_update = elapsed + duration_update_interval
 
+            # Closed-loop admission slots ("robots"): a finished workload's slot takes the next one.
+            robot_of: dict[asyncio.Task[None], int] = {}
+
+            def next_robot() -> int | None:
+                if concurrency is None:
+                    return None
+                busy = {robot_of[task] for task in active if task in robot_of}
+                return next(robot for robot in range(concurrency + len(busy) + 1) if robot not in busy)
+
             def check_completed_workload(task: asyncio.Task[None]) -> None:
+                robot_of.pop(task, None)
                 # The request guard can cancel task_complete while asyncio.wait
                 # returns that same task at the fixed deadline. This is the
                 # normal zero-drain cutoff, not a failed workload/teardown.
@@ -2885,8 +2990,10 @@ class Client:
                     and admitted_workloads < concurrency
                     else None
                 )
+                robot = next_robot()
+                robot_token = current_robot.set(robot)
                 active.add(
-                    asyncio.create_task(
+                    task := asyncio.create_task(
                         self._run_workload(
                             next_workload,
                             benchmark_start=benchmark_start,
@@ -2911,6 +3018,9 @@ class Client:
                         )
                     )
                 )
+                current_robot.reset(robot_token)
+                if robot is not None:
+                    robot_of[task] = robot
                 admitted_workloads += 1
                 if replay_once and admitted_workloads == len(workload_list):
                     exhausted = True

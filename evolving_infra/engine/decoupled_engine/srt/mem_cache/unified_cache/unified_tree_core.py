@@ -69,6 +69,7 @@ from decoupled_engine.srt.mem_cache.peer_kv_touch import (
     resolve_touch_node,
 )
 from decoupled_engine.srt.mem_cache.radix_cache import RadixKey
+from decoupled_engine.srt.mem_cache.unified_cache import pear_gdn_policy
 from decoupled_engine.srt.mem_cache.unified_cache.cache_action import (
     BackupKV,
     CacheAction,
@@ -143,6 +144,8 @@ class UnifiedTreeNode:
     host_session_known = False
     host_session_unknown = False
     host_session_anchors = None
+    # PEAR sessions whose page-aligned input ends at this node.
+    host_session_input_ends = 0
     # SGLANG_SYMMETRIC_SKIP_D_ROLE_KV_EVENTS (mem_cache/events.py
     # DRoleEventGate): True on a node that D-role work created.
     kv_events_d_role = False
@@ -690,6 +693,12 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self.stale_leaf_set_updates = 0
         # NodeId -> number of in-flight D->H backups below it; see begin_backup_guard.
         self._backup_guarded_ancestors: dict[NodeId, int] = {}
+        # PEAR GDN cache rules (pear_gdn_policy): states leave with their KV.
+        # The controller sets pear_gdn_state_fallback for its last-resort walk.
+        self.pear_gdn = pear_gdn_policy.enabled() and ComponentType.MAMBA in getattr(
+            self, "component_types", ()
+        )
+        self.pear_gdn_state_fallback = False
         # The attached peer_kv_servicer must survive reset: flush relies on
         # UnifiedRadixCache.reset() -> push_clear() to empty the shadow index,
         # and the tree must keep feeding it afterwards.
@@ -1538,10 +1547,17 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         """FULL host tokens of tagged nodes whose count is now 0 (stats only)."""
         return self.retention_host_scan()[0]
 
-    def retention_ready_tokens(self, path) -> int:
+    def release_unused_pear_checkpoint(self, node) -> None:
+        if node is None or node is self.root_node or node.deleted or not node.children:
+            return
+        mamba = self.components_by_type[ComponentType.MAMBA]
+        mamba._pear_release_if_stale(node, mamba._pear_node_end(node))
+
+    def retention_ready_tokens(self, path, required_tokens=None) -> int:
         """Tokens of ``path`` (anchor first, root excluded) that a resume can
         take from the host, counted from the root: FULL host copies with no
-        write-through in flight, plus the SWA a match needs at their end.
+        write-through in flight, plus the SWA window or PEAR GDN state a
+        match needs at its endpoint.
 
         A FULL-only tree counts the FULL copies alone. The uniform lifecycle
         also needs each node's whole SWA on the host: under window residency a
@@ -1556,6 +1572,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         swa = self.components_by_type.get(ComponentType.SWA)
         uniform = getattr(swa, "uniform_lifecycle", False)
         trailing = swa is not None and not uniform
+        recurrent = ComponentType.MAMBA in self.components_by_type
         ready = resumable = 0
         run = float("inf")
         for node in reversed(path):
@@ -1564,6 +1581,13 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             if uniform and not self._swa_host_complete(node):
                 break
             ready += len(node.key)
+            if recurrent:
+                # A state belongs to one exact boundary. A checkpoint past the
+                # requested prefix cannot attest to an earlier handover.
+                if required_tokens is not None and ready > required_tokens:
+                    break
+                if node.component_data[ComponentType.MAMBA].host_value is not None:
+                    resumable = ready
             if trailing:
                 if node.component_data[ComponentType.SWA].host_value is None:
                     run = 0
@@ -1571,7 +1595,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                     run += len(node.key)
                 if run >= swa.sliding_window_size:
                     resumable = ready
-        return resumable if trailing else ready
+        return resumable if trailing or recurrent else ready
 
     def _inc_hit_count_and_check(self, node: UnifiedTreeNode) -> bool:
         """Increment hit count; check whether a write backup should be fired."""
@@ -2297,6 +2321,15 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
     def _uniform_eviction_component(
         self, component_type: ComponentType, host: bool = False
     ) -> ComponentType:
+        if (
+            component_type == ComponentType.MAMBA
+            and self.pear_gdn
+            and not self.pear_gdn_state_fallback
+        ):
+            # PEAR GDN cache rules 2 and 5: a state goes only with its KV, so
+            # a request for state slots evicts least recently used text tails
+            # (whole leaves) and counts the states they free.
+            return BASE_COMPONENT_TYPE
         swa = self.components_by_type.get(ComponentType.SWA)
         if component_type == ComponentType.SWA and getattr(
             swa, "uniform_lifecycle", False
@@ -2663,13 +2696,20 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         requested = component_type
         component_type = self._uniform_eviction_component(component_type, host=True)
         result = DriveHostEvictionResult()
+        if (
+            self.pear_gdn
+            and requested == ComponentType.MAMBA
+            and self.kv_session_retention is None
+        ):
+            self._pear_gdn_drive_host_state_eviction(num_tokens, result)
+            return result
         if self.kv_session_retention is not None:
             if component_type == ComponentType.SWA:
                 # Non-uniform SWA keeps its own host copies (trailing windows).
                 self._drive_retention_swa_host_eviction(num_tokens, result)
             else:
-                # FULL, or SWA paired with FULL under the uniform lifecycle:
-                # whole-node victims, counted in the pool that asked.
+                # PEAR counts KV tokens or GDN slots released by each text
+                # tail. FULL and uniform SWA count tokens in the requesting pool.
                 self._drive_retention_host_eviction(
                     num_tokens,
                     result,
@@ -2739,6 +2779,33 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 reclaim_duplicates(self._reclaim_host_duplicates)
         return result
 
+    def _pear_gdn_drive_host_state_eviction(
+        self, num_states: int, result: DriveHostEvictionResult
+    ) -> None:
+        """PEAR GDN cache rules 2 and 5 on the host tier: free host state slots
+        by evicting the least recently used host text tails, KV with the state,
+        until ``num_states`` states are freed."""
+        full = self.components_by_type[BASE_COMPONENT_TYPE]
+        full._ensure_eviction_strategy()
+        priority = full._host_eviction_strategy
+        heap = [(priority(n), n.id, n) for n in self.evictable_host_leaves]
+        heapq.heapify(heap)
+        ct = ComponentType.MAMBA
+        while result.tracker[ct] < num_states and heap:
+            _, _, x = heapq.heappop(heap)
+            if x not in self.evictable_host_leaves:
+                continue
+            self._evict_host_leaf(
+                x,
+                result.tracker,
+                result.device_frees,
+                result.host_frees,
+                cache_actions=result.cache_actions,
+            )
+            parent = self.eviction_walk_parent(x)
+            if parent is not None and parent in self.evictable_host_leaves:
+                heapq.heappush(heap, (priority(parent), parent.id, parent))
+
     def _drive_retention_host_eviction(
         self, num_tokens, result, measure=BASE_COMPONENT_TYPE, device_drop=False
     ):
@@ -2756,7 +2823,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         SGLANG_KV_SESSION_RETENTION_ORDER (_retention_eviction_key); in both
         orders its freed tokens are counted by idle age (KV_SESSION_STATS).
 
-        ``measure`` is the pool that asked; its freed host tokens end the walk.
+        ``measure`` is the requesting pool. PEAR stops after freeing the requested
+        number of FULL tokens or GDN slots from eligible host-only text tails.
         It is SWA only under the uniform lifecycle, where every victim releases
         its SWA host copy together with its FULL one; a node without an SWA
         host copy frees nothing for it. Under full residency every host copy
@@ -2777,7 +2845,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         retention = self.kv_session_retention
         stats = retention.stats
         has_swa = ComponentType.SWA in self.components_by_type
-        reclaim_duplicates = not self._swa_device_window()
+        # PEAR reclaims host-only text tails and their boundary states. Dropping
+        # an interior duplicate independently would break its segment lifecycle.
+        reclaim_duplicates = not self._swa_device_window() and not self.pear_gdn
 
         def victim_kind(node):
             # How the node is released now: 0 a host-only leaf, 1 the host copy
@@ -2812,7 +2882,6 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             kind = victim_kind(node)
             if kind is None:
                 continue
-            parent = node.parent
             # Read before the release: deleting a leaf moves its anchors up.
             active = node.host_session_active > 0
             host_tick = node.host_last_access_time
@@ -2848,6 +2917,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 stats.note_swa_host_eviction(
                     key[0], result.tracker[ComponentType.SWA] - swa_before, active
                 )
+            # A PEAR tail eviction may have removed several stateless ancestors.
+            parent = self.eviction_walk_parent(node)
             if parent is not None and parent.id not in queued:
                 parent_kind = victim_kind(parent)
                 if parent_kind is not None:
@@ -3529,6 +3600,31 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             has_device = cur.component_data[ct].value is not None
             has_host = cur.component_data[ct].host_value is not None
 
+            if (has_device or has_host) and self._pear_gdn_stateless_leaf(cur):
+                # Rule 2: KV past the last state of a text cannot be matched, so
+                # the eviction of a tail segment runs back to the previous state.
+                if has_device and has_host:
+                    # The device-medium release below skips the host bookkeeping.
+                    self._peer_push_removed(cur)
+                    self.kv_events.record_remove(cur, medium=StorageMedium.CPU)
+                # A device walk counts the device KV it frees; a host walk
+                # reaches only host-only segments and counts their host KV.
+                host_tokens = 0 if has_device else len(cur.component_data[ct].host_value)
+                self._release_all_component_layers(
+                    cur,
+                    StorageMedium.GPU if has_device else StorageMedium.CPU,
+                    tracker,
+                    device_frees,
+                    host_frees,
+                    cache_actions=cache_actions,
+                )
+                tracker[ct] += host_tokens
+                self._remove_leaf_from_parent(cur)
+                parent = cur.parent
+                self._update_evictable_leaf_sets(parent)
+                cur = parent
+                continue
+
             if has_device:
                 self._update_evictable_leaf_sets(cur)
                 break
@@ -3568,6 +3664,96 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             parent = cur.parent
             self._update_evictable_leaf_sets(parent)
             cur = parent
+
+    def pear_gdn_states_locked_only_by(self, node_id: NodeId) -> int:
+        """States on the path to ``node_id`` that one lock alone protects: a
+        request that just locked that path took them out of the evictable count."""
+        ct = ComponentType.MAMBA
+        node = self._node_arena.get(node_id)
+        count = 0
+        while node is not None and node is not self.root_node:
+            if (
+                node.component_data[ct].value is not None
+                and node.component_data[BASE_COMPONENT_TYPE].lock_ref == 1
+            ):
+                count += 1
+            node = node.parent
+        return count
+
+    def pear_gdn_audit(self) -> dict:
+        """Counts of the PEAR GDN cache rules over the whole tree: states on
+        each tier, states of internal nodes off the checkpoint grid (rule 3
+        leaves none unless a request holds them), stateless leaves (rule 2
+        leaves none), and the last-resort drops so far."""
+        ct = ComponentType.MAMBA
+        audit = {
+            "device_states": 0,
+            "host_states": 0,
+            "device_checkpoints": 0,
+            "internal_off_grid_device": 0,
+            "internal_off_grid_host": 0,
+            "locked_internal_off_grid": 0,
+            "stateless_leaves": 0,
+            "device_kv_tokens": 0,
+            "dropped_internal_states": pear_gdn_policy.DROPS.internal_states_dropped,
+            "skipped_checkpoint_inserts": pear_gdn_policy.DROPS.checkpoint_inserts_skipped,
+            "kv_admission_shortfalls": pear_gdn_policy.DROPS.kv_admission_shortfalls,
+        }
+        stack = [(self.root_node, 0)]
+        while stack:
+            node, end = stack.pop()
+            for child in node.children.values():
+                child_end = end + len(child.key)
+                stack.append((child, child_end))
+                cd = child.component_data[ct]
+                full = child.component_data[BASE_COMPONENT_TYPE]
+                if full.value is not None:
+                    audit["device_kv_tokens"] += len(full.value)
+                on_grid = pear_gdn_policy.is_checkpoint(child_end)
+                if cd.value is not None:
+                    audit["device_states"] += 1
+                    audit["device_checkpoints"] += on_grid
+                    if child.children and not on_grid:
+                        audit["internal_off_grid_device"] += 1
+                        audit["locked_internal_off_grid"] += cd.lock_ref > 0
+                if cd.host_value is not None:
+                    audit["host_states"] += 1
+                    if child.children and not on_grid:
+                        audit["internal_off_grid_host"] += 1
+                if (
+                    not child.children
+                    and cd.value is None
+                    and cd.host_value is None
+                ):
+                    audit["stateless_leaves"] += 1
+        return audit
+
+    def eviction_walk_parent(self, node: UnifiedTreeNode) -> Optional[UnifiedTreeNode]:
+        """The node a leaf-heap eviction walk re-examines after evicting
+        ``node``: its parent. Under the PEAR GDN cache rules the eviction of a
+        tail segment also deletes the stateless nodes above it (rule 2), so the
+        node that may have become a leaf is the first ancestor still in the
+        tree; a walk that only looked at the deleted parent would leave that
+        checkpoint behind although the evictable counts include it."""
+        parent = node.parent
+        if self.pear_gdn:
+            while parent is not None and parent.deleted:
+                parent = parent.parent
+        return parent
+
+    def _pear_gdn_stateless_leaf(self, node: UnifiedTreeNode) -> bool:
+        """A childless node without any state (device or host) under the PEAR
+        GDN cache rules, with no transfer in flight: its KV is unreachable."""
+        if not self.pear_gdn or node.children:
+            return False
+        cd = node.component_data[ComponentType.MAMBA]
+        return (
+            cd.value is None
+            and cd.host_value is None
+            and node.write_through_pending_id is None
+            and node.load_back_pending_id is None
+            and not self._backup_guarded_ancestors.get(node.id)
+        )
 
     def _is_device_leaf(self, node: UnifiedTreeNode) -> bool:
         """D-leaf: Full device value present, no child with Full KV on device,
@@ -4227,6 +4413,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 node.write_through_pending_id = None
                 # The backed-up copy becomes a tracked duplicate only now.
                 self._update_duplicate_tracking(node)
+                if self.pear_gdn and node.children:
+                    # PEAR GDN cache rule 3 waits for the copy of an old tail.
+                    mamba = self.components_by_type[ComponentType.MAMBA]
+                    mamba._pear_release_if_stale(node, mamba._pear_node_end(node))
             # Window residency: advertise the CPU tier only once the host
             # holds this node's SWA as well (I3), like the servicer push.
             if not window or self._swa_host_complete(node):
@@ -4322,6 +4512,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         servicer = self.peer_kv_servicer
         if servicer is None or not node.hash_value:
             return
+        self._peer_push_mamba_removed(node)
         full_hv = node.component_data[BASE_COMPONENT_TYPE].host_value
         num_pages = len(node.hash_value)
         if full_hv is None or len(full_hv) < num_pages * self.page_size:
@@ -4344,6 +4535,30 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             peer_page_keys(node.hash_value, node.key.cache_salt, node.key.extra_key),
             kv_pages,
         )
+
+    def _peer_push_mamba_store(self, node: UnifiedTreeNode, keys: list) -> None:
+        """Tell the servicer which host state slot holds the state at the end
+        of ``node`` (its last page key), when the servicer serves states."""
+        if ComponentType.MAMBA not in self.component_types:
+            return
+        push = getattr(self.peer_kv_servicer, "push_mamba_store", None)
+        cd = node.component_data[ComponentType.MAMBA]
+        if push is None or cd.host_value is None or not keys:
+            return
+        push(keys[-1], cd.host_value)
+        cd.metadata["peer_mamba_key"] = keys[-1]
+
+    def _peer_push_mamba_removed(self, node: UnifiedTreeNode) -> None:
+        """Withdraw the state pushed by _peer_push_mamba_store, before its host
+        slot is freed; a node whose state was never pushed sends nothing."""
+        if ComponentType.MAMBA not in self.component_types:
+            return
+        key = node.component_data[ComponentType.MAMBA].metadata.pop(
+            "peer_mamba_key", None
+        )
+        push = getattr(self.peer_kv_servicer, "push_mamba_removed", None)
+        if key is not None and push is not None:
+            push(key)
 
     def _peer_push_swa_removed(self, node: UnifiedTreeNode) -> None:
         servicer = self.peer_kv_servicer
@@ -4439,6 +4654,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                         if start >= 0:
                             swa_pages[i] = swa_hv[start : start + self.page_size]
             servicer.push_store(keys, kv_pages, swa_pages)
+        self._peer_push_mamba_store(node, keys)
         if self.peer_demote_resolver or self.peer_touch_resolver:
             self._peer_demote_index[keys[-1]] = node
             if self._peer_demote_recent:
@@ -5570,12 +5786,27 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         return self.component_evictable_size_.get(ComponentType.SWA, 0)
 
     def mamba_evictable_size(self) -> int:
+        if self.pear_gdn:
+            # A state is evictable only with its KV: on a node no request locks
+            # (path locks cover every ancestor of a locked node, so the whole
+            # subtree below an unlocked node is unlocked too).
+            ct = ComponentType.MAMBA
+            return sum(
+                1
+                for node in self.lru_lists[ct].cache.values()
+                if node.component_data[ct].lock_ref == 0
+                and node.component_data[BASE_COMPONENT_TYPE].lock_ref == 0
+            )
         return self.component_evictable_size_.get(ComponentType.MAMBA, 0)
 
     def swa_protected_size(self) -> int:
         return self.component_protected_size_.get(ComponentType.SWA, 0)
 
     def mamba_protected_size(self) -> int:
+        if self.pear_gdn:
+            # The states mamba_evictable_size leaves out: on a locked path.
+            states = len(self.lru_lists[ComponentType.MAMBA].cache)
+            return states - self.mamba_evictable_size()
         return self.component_protected_size_.get(ComponentType.MAMBA, 0)
 
     def structural_summary(self) -> list[int]:

@@ -96,11 +96,23 @@ class Ctl:
                 time.sleep(5 + 5 * random.random())
 
 
+def is_efa(nic: str) -> bool:
+    """AWS EFA devices appear as rdmap<bus>s<slot> (mlx5_<n> for InfiniBand / RoCE)."""
+    return nic.startswith("rdmap")
+
+
 def nic_map() -> dict[str, str]:
-    """GPU index -> the RDMA NIC with the longest common PCI path (index order as fallback)."""
+    """GPU index -> its RDMA devices by PCI locality (the longest common PCI path; index order as
+    fallback). InfiniBand / RoCE: the one NIC beside each GPU. AWS EFA: every EFA device beside the
+    GPU (four per H100 on p5), comma-separated, as --disaggregation-ib-device takes them."""
+    if not os.path.isdir("/sys/class/infiniband"):
+        return {}
     nics = sorted(os.listdir("/sys/class/infiniband"))
+    if not nics:
+        return {}
     gpus = [line.split(",") for line in sh("nvidia-smi --query-gpu=index,pci.bus_id --format=csv,noheader").splitlines()]
     nic_paths = {n: os.path.realpath(f"/sys/class/infiniband/{n}/device").split("/") for n in nics}
+    efa = bool(nics) and all(is_efa(n) for n in nics)
     mapping, used = {}, set()
     for idx, bus in gpus:
         dev = f"/sys/bus/pci/devices/{bus.strip().lower()[-12:]}"
@@ -109,10 +121,13 @@ def nic_map() -> dict[str, str]:
             continue
         gp = os.path.realpath(dev).split("/")
 
-        def score(n):
-            common = next((i for i, (a, b) in enumerate(zip(gp, nic_paths[n])) if a != b), min(len(gp), len(nic_paths[n])))
-            return common, n not in used
-        best = max(nics, key=score)
+        def common(n):
+            return next((i for i, (a, b) in enumerate(zip(gp, nic_paths[n])) if a != b), min(len(gp), len(nic_paths[n])))
+        if efa:
+            top = max(common(n) for n in nics)
+            mapping[idx.strip()] = ",".join(n for n in nics if common(n) == top)
+            continue
+        best = max(nics, key=lambda n: (common(n), n not in used))
         used.add(best)
         mapping[idx.strip()] = best
     return mapping

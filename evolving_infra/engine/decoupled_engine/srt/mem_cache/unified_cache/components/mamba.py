@@ -40,6 +40,7 @@ from decoupled_engine.srt.mem_cache.unified_cache.components.base import (
     TreeComponent,
     get_and_increase_time_counter,
 )
+from decoupled_engine.srt.mem_cache.unified_cache import pear_gdn_policy
 from decoupled_engine.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     BaseEvictionResult,
 )
@@ -240,6 +241,7 @@ class MambaComponent(TreeComponent):
                 self.reclaimable_value_len(node)
             )
             self._emit_excess_path_states_eviction(node, cache_actions)
+            self._pear_release_stale_states(node)
             return
         if node.component_data[self.component_type].value is None:
             self.tree_core.set_component_device_value(
@@ -247,10 +249,81 @@ class MambaComponent(TreeComponent):
             )
             node.last_access_time = get_and_increase_time_counter()
             self._emit_excess_path_states_eviction(node, cache_actions)
+            self._pear_release_stale_states(node)
             return
         self.tree_core.lru_lists[self.component_type].reset_node_mru(node)
         node.last_access_time = get_and_increase_time_counter()
         result.mamba_exist = True
+        self._pear_release_stale_states(node)
+
+    # ---- PEAR GDN cache rule 3 (pear_gdn_policy) ----
+
+    def _pear_release_stale_states(self, node: UnifiedTreeNode) -> None:
+        """Free the old tail states of the text that ends at ``node``.
+
+        An interior node keeps its state at periodic checkpoints and at a
+        registered branch's input or output boundary. An in-flight transfer
+        or a request lock also keeps the state until the owner releases it.
+        """
+        if not self.tree_core.pear_gdn:
+            return
+        root = self.tree_core.root_node
+        path = []
+        cur = node
+        while cur is not None and cur is not root:
+            path.append(cur)
+            cur = cur.parent
+        end = sum(len(n.key) for n in path)
+        for n in path:
+            if n.children:
+                self._pear_release_if_stale(n, end)
+            end -= len(n.key)
+
+    def _pear_node_end(self, node: UnifiedTreeNode) -> int:
+        end = 0
+        root = self.tree_core.root_node
+        cur = node
+        while cur is not None and cur is not root:
+            end += len(cur.key)
+            cur = cur.parent
+        return end
+
+    def _pear_release_if_stale(self, node: UnifiedTreeNode, end: int) -> None:
+        if (
+            pear_gdn_policy.is_checkpoint(end)
+            or node.host_session_anchors
+            or node.host_session_input_ends
+        ):
+            return
+        ct = self.component_type
+        cd = node.component_data[ct]
+        no_transfer = (
+            node.write_through_pending_id is None and node.load_back_pending_id is None
+        )
+        if cd.value is not None and cd.lock_ref == 0 and no_transfer:
+            self.tree_core.component_evictable_size_[ct] -= self.reclaimable_value_len(
+                node
+            )
+            value = cd.value
+            cd.value = None
+            lru = self.tree_core.lru_lists[ct]
+            if lru.in_list(node):
+                lru.remove_node(node)
+            self._free_mamba_value(value)
+        if cd.host_value is not None and cd.host_lock_ref == 0 and no_transfer:
+            self.tree_core._peer_push_mamba_removed(node)
+            host_lru = self.tree_core.host_lru_lists[ct]
+            if host_lru.in_list(node):
+                host_lru.remove_node(node)
+            host_value = cd.host_value
+            cd.host_value = None
+            self.free_host_values([host_value])
+        elif cd.value is None and cd.host_value is not None:
+            # The host copy waits for its transfer or lock; it is a host-only
+            # state until then, like after a device eviction.
+            host_lru = self.tree_core.host_lru_lists[ct]
+            if not host_lru.in_list(node):
+                host_lru.insert_mru(node)
 
     def _emit_excess_path_states_eviction(
         self,
@@ -258,7 +331,7 @@ class MambaComponent(TreeComponent):
         cache_actions: list[CacheAction | ComponentAction],
     ) -> None:
         """Defer the path-cap eviction so it runs after the insert's BackupKV."""
-        if self.mamba_max_states_per_path < 0:
+        if self.mamba_max_states_per_path < 0 or self.tree_core.pear_gdn:
             return
         cache_actions.append(MambaEvictExcessPathStates(tail.id))
 
@@ -353,6 +426,8 @@ class MambaComponent(TreeComponent):
         # Host layer
         host_lru = self.tree_core.host_lru_lists[self.component_type]
         if EvictLayer.HOST in target and cd.host_value is not None:
+            # A state can leave the host while the node's KV stays there.
+            self.tree_core._peer_push_mamba_removed(node)
             host_freed = len(cd.host_value)
             host_frees[self.component_type].append(cd.host_value)
             cd.host_value = None
@@ -435,6 +510,10 @@ class MambaComponent(TreeComponent):
             # Keep the state live until the controller has attempted its host
             # backup. Session cursors advance after the resumed tombstone.
             return InternalStateBackup(node_id=x.id, num_tokens=1)
+        if self.tree_core.pear_gdn:
+            # Only the controller's last-resort walk reaches here under the
+            # PEAR GDN cache rules: the state goes without its KV.
+            pear_gdn_policy.DROPS.note_internal_drop()
         self.tree_core._evict_component_and_detach_lru(
             x,
             self,
@@ -512,6 +591,8 @@ class MambaComponent(TreeComponent):
                     host_lru = self.tree_core.host_lru_lists[ct]
                     if not host_lru.in_list(node):
                         host_lru.insert_mru(node)
+                if self.tree_core.pear_gdn and node.children:
+                    self._pear_release_if_stale(node, self._pear_node_end(node))
                 self.tree_core._update_evictable_leaf_sets(node)
             return
 
@@ -522,7 +603,23 @@ class MambaComponent(TreeComponent):
             self.tree_core.component_protected_size_[ct] -= vlen
         cd.lock_ref -= 1
         if cd.lock_ref == 0:
+            if self.tree_core.pear_gdn and node.children and cd.value is not None:
+                # Rule 3, deferred: the request that held this old tail is done
+                # with it.
+                self._pear_release_if_stale(node, self._pear_node_end(node))
             self.tree_core._update_evictable_leaf_sets(node)
+
+    def _pear_try_alloc_slot(self, req: Optional[Req]) -> Optional[torch.Tensor]:
+        """A state slot for a checkpoint insert, or None when even eviction
+        cannot free one (the insert is then skipped, not the request)."""
+        pool = self.cache.req_to_token_pool
+        slot = pool.mamba_allocator.alloc(1)
+        if slot is None:
+            self.cache.evict_for_alloc(EvictParams(num_tokens=0, mamba_num=1))
+            slot = pool.mamba_allocator.alloc(1)
+        if slot is None:
+            pear_gdn_policy.DROPS.note_skipped_insert()
+        return slot
 
     def _alloc_mamba_slot(self, req: Optional[Req] = None) -> torch.Tensor:
         """Allocate one mamba pool slot, evicting if necessary."""
@@ -663,7 +760,12 @@ class MambaComponent(TreeComponent):
                         req.kv.mamba_pool_idx.view(-1)
                     )
             elif self.cache.enable_mamba_extra_buffer:
-                new_slot = self._alloc_mamba_slot(req)
+                if self.tree_core.pear_gdn:
+                    new_slot = self._pear_try_alloc_slot(req)
+                    if new_slot is None:
+                        return 0
+                else:
+                    new_slot = self._alloc_mamba_slot(req)
                 mamba_value_donated = (
                     self.cache.req_to_token_pool.donate_mamba_ping_pong_slot(
                         req, new_slot

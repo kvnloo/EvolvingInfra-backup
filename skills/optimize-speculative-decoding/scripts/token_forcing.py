@@ -51,10 +51,11 @@ lists:
   up = sum over C of max(0, p_sys - p_scorer) + max(0, p_sys(A) - min(scorer's unlisted mass,
        |A| x the scorer's smallest listed probability))
 down is the same with the two sides swapped, and d = max(up, down). With the same tokens in both lists
-d is the distance over them with every other token merged into one category. At every position the
-scorer's K tokens must hold every token the
-decoding rule can output: K >= top_k when top_k > 0, else probability at least top_p (0.999 when top_p
-is 1). Stock's d measure rounding. At each batch size, with at least 10 000 positions on each side,
+d is the distance over them with every other token merged into one category. The scorer's K tokens must
+hold every token the decoding rule can output (K >= top_k when top_k > 0, else probability at least top_p,
+0.999 when top_p is 1) at all but at most 0.01 % of each side's positions: without top-k, the nucleus of
+a few flat positions is larger than any K a run can keep. Such a position keeps its d, still a lower
+bound, and is counted in the output. Stock's d measure rounding. At each batch size, with at least 10 000 positions on each side,
 the candidate fails under either rule:
 - level rule: at the 50th, 90th, 99th or 99.9th percentile its d exceeds max(2 x stock's d, 1e-4);
 - event rule: it has positions with d above max(2 x the largest d of stock, 1e-4), and a one-sided
@@ -91,6 +92,7 @@ AUDIT_SAME = IDENTITY + ("quantization", "kv_cache_dtype", "attention_backend", 
 LEVELS = (0.5, 0.9, 0.99, 0.999)
 FLOOR = 1e-4
 MIN_POSITIONS = 10000
+MAX_UNCOVERED = 1e-4  # positions whose scorer list holds less than the decoding rule can output, per side
 KINDS = ("flat", "peaked", "near_tie", "draft_excess", "target_outside_draft", "top_p")
 CONTROLS = ("no_q", "wrong_q", "residual_p", "bias")
 MIN_DRAWS = 100000
@@ -466,6 +468,7 @@ def probability(base_runs, cand_runs, beyond=0):
     if len(base_runs) != len(cand_runs):
         raise ValueError("--base and --cand must list the same number of scored runs, in matching order")
     sides = collections.defaultdict(lambda: ([], []))
+    uncovered = collections.defaultdict(lambda: [0, 0])
     for (b_batch, b_sampling, b_pos), (c_batch, c_sampling, c_pos) in zip(base_runs, cand_runs):
         if b_batch != c_batch:
             raise ValueError(f"a stock run at batch size {b_batch} is paired with a candidate run at {c_batch}")
@@ -480,17 +483,20 @@ def probability(base_runs, cand_runs, beyond=0):
                     if pos < beyond:
                         continue
                     if not covered(ref_lps, top_k, top_p):
-                        raise ValueError(f"request {rid} position {pos}: the scorer's {len(ref_ids)} tokens do not "
-                                         "hold every token the decoding rule can output; raise --logprobs and --score-top")
+                        uncovered[b_batch][side] += 1
                     sides[b_batch][side].append(total_variation(own_ids, own_lps, ref_ids, ref_lps))
     if not sides:
         raise ValueError(f"no position from {beyond} on")
     results = {}
     for batch, (base, cand) in sorted(sides.items()):
-        for name, values in (("stock", base), ("candidate", cand)):
+        for name, values, missing in (("stock", base, uncovered[batch][0]), ("candidate", cand, uncovered[batch][1])):
             if len(values) < MIN_POSITIONS:
                 raise ValueError(f"batch {batch}: {name} has {len(values)} positions, fewer than {MIN_POSITIONS}; "
                                  "run more requests")
+            if missing > MAX_UNCOVERED * len(values):
+                raise ValueError(f"batch {batch}: at {missing} of {len(values)} {name} positions the scorer's tokens do not "
+                                 "hold every token the decoding rule can output (more than "
+                                 f"{100 * MAX_UNCOVERED:g} %); raise --logprobs and --score-top")
         base.sort()
         cand.sort()
         levels = []
@@ -501,7 +507,8 @@ def probability(base_runs, cand_runs, beyond=0):
         threshold = max(2 * base[-1], FLOOR)
         events = sum(1 for x in cand if x > threshold)
         p_value = all_in_candidate(events, len(cand), len(base))
-        results[batch] = {"stock_positions": len(base), "cand_positions": len(cand), "levels": levels,
+        results[batch] = {"stock_positions": len(base), "cand_positions": len(cand),
+                          "stock_uncovered": uncovered[batch][0], "cand_uncovered": uncovered[batch][1], "levels": levels,
                           "level_verdict": "pass" if all(x["pass"] for x in levels) else "fail",
                           "stock_largest": base[-1], "event_threshold": threshold, "cand_events": events,
                           "event_p_value": p_value, "event_verdict": "pass" if p_value >= 0.05 else "fail"}
@@ -657,7 +664,8 @@ def main() -> int:
             ok = True
             for batch, r in result["batches"].items():
                 print(f"batch {batch}, positions from {args.beyond}: stock {r['stock_positions']}, "
-                      f"candidate {r['cand_positions']}")
+                      f"candidate {r['cand_positions']}; positions whose scorer list holds less than the decoding rule "
+                      f"can output: stock {r['stock_uncovered']}, candidate {r['cand_uncovered']}")
                 for x in r["levels"]:
                     print(f"  level rule, percentile {100 * x['percentile']:g}: stock d {x['stock']:.3g}, candidate "
                           f"{x['candidate']:.3g}, limit {x['limit']:.3g}: {'pass' if x['pass'] else 'fail'}")

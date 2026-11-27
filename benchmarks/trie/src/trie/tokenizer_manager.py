@@ -102,9 +102,12 @@ class TokenizerManager:
 
     @cached_property
     def regular_token_ids(self) -> tuple[int, ...]:
-        """Actual vocabulary IDs, excluding control/special tokens and ID holes."""
-        special = set(self._tokenizer.all_special_ids)
-        pool = tuple(sorted(set(self._tokenizer.get_vocab().values()) - special))
+        """Ordinary text token IDs: the vocabulary without special tokens, without every added
+        token (chat, reasoning and media markers such as <|im_start|>, <think> and image
+        placeholders, which some tokenizers do not list as special) and without ID holes."""
+        excluded = set(self._tokenizer.all_special_ids)
+        excluded |= set(getattr(self._tokenizer, "added_tokens_decoder", None) or {})
+        pool = tuple(sorted(set(self._tokenizer.get_vocab().values()) - excluded))
         if len(pool) < 2:
             raise ValueError("trajectory prefixes require at least two ordinary tokens")
         return pool

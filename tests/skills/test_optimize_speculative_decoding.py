@@ -539,6 +539,22 @@ def test_probability_check_refuses_an_uncovered_decoding_rule_too_few_positions_
         forcing.probability(base, [(16, SAMPLING, positions(rng, 120, 100))])
 
 
+def test_probability_check_keeps_a_rare_position_whose_nucleus_exceeds_the_lists():
+    forcing = script("token_forcing")
+    rng = random.Random(7)
+    base = [(8, SAMPLING, positions(rng, 120, 100))]
+    cand = positions(rng, 120, 100)
+    o, ol, ids, lps = cand["r3"][5]
+    cand["r3"][5] = (o, ol, ids[:3], lps[:3])  # one flat position: the scorer's 3 tokens hold 0.75 < top_p
+    result = forcing.probability(base, [(8, SAMPLING, cand)])["batches"][8]
+    assert result["cand_uncovered"] == 1 and result["stock_uncovered"] == 0
+    assert result["level_verdict"] == "pass" and result["event_verdict"] == "pass"
+    many = {rid: [(o, ol, ids[:3], lps[:3]) if k < 2 else (o, ol, ids, lps) for k, (o, ol, ids, lps) in enumerate(rows)]
+            for rid, rows in positions(rng, 120, 100).items()}
+    with pytest.raises(ValueError, match="every token the decoding rule can output"):
+        forcing.probability(base, [(8, SAMPLING, many)])
+
+
 def test_probability_check_reads_runs_kept_at_temperature_one_with_one_k(tmp_path):
     forcing = script("token_forcing")
     ids, lps = [3, 1], [math.log(0.9), math.log(0.1)]

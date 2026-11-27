@@ -60,7 +60,12 @@ from decoupled_engine.srt.disaggregation.symmetric.export_table import (
     window_export_spill_range,
     window_export_swa_floor,
 )
-from decoupled_engine.srt.disaggregation.symmetric.import_queue import ImportQueue, ceil_align
+from decoupled_engine.srt.disaggregation.symmetric.import_queue import (
+    IMPORT_CLIENT_ABORT,
+    IMPORT_FAILED_ABORT_PREFIX,
+    ImportQueue,
+    ceil_align,
+)
 from decoupled_engine.srt.disaggregation.symmetric.marks import MarkError, parse_kv_marks
 from decoupled_engine.srt.disaggregation.utils import (
     DisaggregationMode,
@@ -1603,6 +1608,9 @@ class SchedulerSymmetricMixin:
                 "prealloc_retries": (
                     queue.stats_prealloc_retries if queue is not None else 0
                 ),
+                "state_slot_holds": (
+                    queue.stats_state_slot_holds if queue is not None else 0
+                ),
                 "swa_tail_import": (
                     bool(queue.swa_tail_import) if queue is not None else False
                 ),
@@ -1835,7 +1843,19 @@ class SchedulerSymmetricMixin:
                 release_kv_cache(req, self.tree_cache, checkpoint=True)
 
     def _symmetric_import_fallback(self: Scheduler, req: Req, reason: str) -> None:
-        """Import failed / timed out: recompute locally."""
+        """An import every rank ended, with every rank's READs stopped: the client
+        aborted it, or it failed or timed out. A failed import under late D ends its
+        D-leg with an abort whose message starts with IMPORT_FAILED_ABORT_PREFIX: the
+        distributed tokenizer and the router resume the request on a new P/D pair. Other
+        failed imports are recomputed locally."""
+        if reason == IMPORT_CLIENT_ABORT:
+            from decoupled_engine.srt.managers.scheduler import _make_abort_req
+
+            self.import_queue.release_failed(req)
+            self.ipc_channels.send_to_tokenizer.send_output(_make_abort_req(req), req)
+            forget_kv_session_request(self, req)
+            logger.debug("Abort import request. rid=%s", req.rid)
+            return
         compute_first = (
             getattr(self.export_table, "compute_before_allocation", False) is True
         )
@@ -1844,15 +1864,18 @@ class SchedulerSymmetricMixin:
             req.rid,
             req.transfer_id,
             reason,
-            "ending request" if compute_first else "recomputing locally",
+            "ending the D-leg for a resume on a new pair"
+            if compute_first
+            else "recomputing locally",
         )
         self.import_queue.release_failed(req)
         if compute_first:
             # This protocol promises either the selected owner's result or a
-            # terminal error. A failed/expired allocation must not recompute.
+            # terminal error. A failed/expired allocation must not recompute:
+            # the tokenizer resumes the request on a new pair instead.
             prepare_abort(
                 req,
-                f"Compute-before-allocation import failed: {reason}",
+                IMPORT_FAILED_ABORT_PREFIX + reason,
                 status_code=HTTPStatus.SERVICE_UNAVAILABLE,
             )
         if req.finished():
@@ -1891,6 +1914,14 @@ class SchedulerSymmetricMixin:
                     .get("layout_type")
                     is None
                 ]
+                qwen_items = [
+                    item
+                    for item in mm_input.mm_items
+                    if (item.model_specific_data or {})
+                    .get("image_config", {})
+                    .get("layout_type")
+                    == "qwen3_5"
+                ]
                 pending = [
                     item
                     for item in mm_input.mm_items
@@ -1900,7 +1931,7 @@ class SchedulerSymmetricMixin:
                     (item.model_specific_data or {})
                     .get("image_config", {})
                     .get("layout_type")
-                    not in (None, "kimi_k25")
+                    not in (None, "kimi_k25", "qwen3_5")
                     for item in pending
                 ):
                     raise ValueError("Unsupported metadata-only image layout")
@@ -1916,6 +1947,14 @@ class SchedulerSymmetricMixin:
                     )
 
                     materialize_deepseek_images(deepseek_items)
+                if qwen_items:
+                    from decoupled_engine.srt.multimodal.processors.qwen_vl import (
+                        materialize_prepared_images as materialize_qwen_images,
+                    )
+
+                    materialize_qwen_images(
+                        qwen_items, processor=getattr(self, "processor", None)
+                    )
             except Exception as exc:
                 recovered = False
                 logger.warning(

@@ -97,3 +97,72 @@ requests excluded), token-weighted prefix hit, client TTFT percentiles.
 - H200 on GCP only; GPU type and placement are fixed so that results are comparable across runs.
 - Modal can pre-empt GPU containers; a pre-empted run is invalid and is rerun with a new run id.
 - The harness covers one, two and eight nodes.
+
+## PEAR on H100 (`pear_app.py`)
+
+`pear_app.py` runs PEAR (Qwen3.8-27B-PEAR with the DFlash2 drafter, images) on Modal H100 nodes:
+clustered AWS p5 nodes (`H100!:8`, `rdma=True`, `cloud="aws"`; `PEAR_CLOUD` changes the cloud),
+whose RDMA devices are EFA, so every engine runs Mooncake's EFA transport (`MOONCAKE_PROTOCOL=efa`,
+the image's Mooncake is built with it; [docker/README.md](../../docker/README.md#aws-efa)).
+`pear_stack.py` holds the commands: the shared engine settings of the PEAR experiment (page 256,
+context 262,144, FP32 GDN state, `extra_buffer` GDN caching every 256 tokens, 4096 MB preprocessing
+cache, DFlash2), 62 GB of host KV per TP process (496 GB per node), and the paper's router flags with
+KV session retention off in the historical plan. Set `"kv_session_retention": true` on a plan or
+phase to enable PEAR GDN session retention on its symmetric workers and router. The router then
+uses the `retain` import policy, and the replay client sends END when each agent branch finishes.
+Every engine runs the final PEAR switches of the target model
+(`PEAR_TARGET_SWITCHES` in `pear_stack.py`: the fused QK norm), every engine that speculates also those
+of speculative decoding (`PEAR_SPEC_SWITCHES`: the DFlash2 tree verify with kernel B and its
+companions, the draft vocabulary subset; an engine without speculation fails to start with them), and
+over EFA every engine sets `FI_EFA_ENABLE_SHM_TRANSFER=0`, since libfabric's shared-memory path between
+the engines of a node moved KV at 0.02 GB/s. Every engine keeps an idle HTTP connection open for 120 s
+(`SGLANG_TIMEOUT_KEEP_ALIVE=120`; uvicorn's default is 5 s), longer than the 90 s for which the router's
+pooled clients (its load polls) keep one, so no request goes out on a connection the engine has closed. Each engine sees only the four GPUs of its slot
+(`CUDA_VISIBLE_DEVICES`) and numbers them 0-3, its RDMA device map too, so the engine processes that do
+not choose a GPU stay on the engine's own first GPU. A plan (JSON, format in `pear_stack.py`) runs phases of plain
+engines, scorers (no speculation, FP32 output layer) and symmetric P/D workers with the KV indexer and
+the router, and steps: `fixed_batch_client.py` runs, shell commands, HTTP calls.
+
+```bash
+m() { uv run --no-project --with modal==1.5.5 modal "$@"; }
+m run examples/modal/pear_app.py::check_image_main                        # CPU: image contents
+m run examples/modal/pear_app.py::bench --nodes 1 --protocols efa,tcp     # GPU-to-GPU READ bandwidth, one node
+m run examples/modal/pear_app.py::bench --nodes 2 --protocols efa         # the same between two nodes
+m run --detach examples/modal/pear_app.py::plan --file PLAN.json           # a plan on 1, 2, 4 or 8 nodes
+```
+
+A one-node plan whose `protocol` is `tcp` runs on a plain (not clustered) 8-GPU H100 machine, which
+Modal grants sooner; Mooncake then moves KV over TCP. Every other plan runs on clustered nodes with
+RDMA, a one-node `efa` plan as well: its P and D move KV over EFA between the GPUs of that node, the
+same way as between two nodes. `plans/pear-1node.json` runs a 1P1D over EFA on one clustered node
+with the D->P return, then the same engine without
+speculative decoding and the scorer, and checks the per-token probabilities and the next turns' P
+hits; `plans/pear-2node.json` measures the cross-node READ bandwidth, runs a cross-node 1P1D over
+EFA, a 2P2D with three role changes under the robot replay (36 robots, prepared path), the
+probability checks, and a planner run under the replay:
+
+```bash
+export PEAR_IMAGE_CONTEXT=<a snapshot of this checkout>    # e.g. git archive HEAD | tar x -C <dir>
+m run --detach examples/modal/pear_app.py::plan --file examples/modal/plans/pear-1node.json
+m run --detach examples/modal/pear_app.py::plan --file examples/modal/plans/pear-2node.json
+```
+
+They read the request files and replay workloads the PEAR study put on `pear-specdec-runs`
+(`/runs/pear-serve/stack/requests/`, `/runs/pear-serve/replay/workloads-20261124/`).
+
+The image is `docker/Dockerfile` built as one Modal layer per section: the lines before its engine
+section (dependencies, FlashInfer, Mooncake, rdma-core, router) on the base image, then the engine,
+the services and the replay client each as a layer of its own, so a change to the engine's code
+rebuilds only the last three. `PEAR_IMAGE_CONTEXT` builds the image from another directory than this checkout (a frozen snapshot,
+so that editing engine code does not rebuild the image): the checkout's Python sources are mounted at
+`/opt/pear-dev` at container start and come first on every process's import path. Results go to the
+Volume `pear-specdec-runs` under `/pear-serve/stack/<run_id>/node<rank>/`; weights come from
+`pear-specdec-weights` and the LIBERO trace from `pear-specdec-inputs`. `pear_checks.py` reads a
+finished phase: the prefix hits of every follow-up turn per worker (from the engines' request
+traces), the accepted tokens per verify step of each client run, and the peer KV servicer's lookups
+and the reader's pulls counted by refusal reason and verdict (`peers`, from the phase's
+`peer-trace/<worker>/` records). For a long replay, `loads-sample` runs in the background of a phase
+and writes the decode engine's `/v1/loads` every 2 s, and `records` adds what `score.py` leaves out:
+the end-to-end latency p50 by `score.py`'s rule, the decode engine's running, waiting and importing
+requests and its KV use over the replay and the score window, and per engine the allocator's retry
+warnings and out-of-memory lines.

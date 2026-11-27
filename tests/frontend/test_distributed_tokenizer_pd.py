@@ -35,14 +35,23 @@ except ModuleNotFoundError:
     HAS_IMAGE_LAYOUT = False
 NO_IMAGE_LAYOUT = "needs the engine's image layout module (install decoupled-engine)"
 
+# The image processor settings of PEAR's (Qwen3.5) processor_config.json.
+QWEN_PROCESSOR = {"patch_size": 16, "merge_size": 2, "temporal_patch_size": 2,
+                  "size": {"shortest_edge": 65536, "longest_edge": 16777216},
+                  "image_mean": [0.5] * 3, "image_std": [0.5] * 3}
+
+
 @asynccontextmanager
 async def harness(prefill=None, decode=None, callback=None, token_count=19, callback_http=None,
                   outbox_max_plans=1024, abort_http=None, router=None,
-                  image_config=None, public_url=None):
+                  image_config=None, public_url=None, tokens=None, tokenized=None):
     seen, events = [], []
 
     async def tokenize(req):
-        return web.json_response({"tokens": list(range(token_count)), "count": token_count})
+        if tokenized is not None:
+            tokenized.append(await req.json())
+        ids = list(range(token_count)) if tokens is None else tokens
+        return web.json_response({"tokens": ids, "count": len(ids)})
 
     async def invoke(req):
         value = await req.json()
@@ -872,6 +881,70 @@ def test_decode_migrated_before_its_first_token_resumes_with_the_same_input():
     asyncio.run(scenario())
 
 
+def test_decode_ended_by_a_failed_import_resumes_on_a_new_pair():
+    """The engine ends a D-leg whose KV import failed with an abort message that names
+    it; the migration query carries that message, so the router can move the D-leg,
+    and the request completes on the new pair with no failure seen by the client."""
+    from evolving_infra.router.frontend.forward import IMPORT_FAILED_ABORT_PREFIX
+
+    message = IMPORT_FAILED_ABORT_PREFIX + "read_failed:rc=-2"
+
+    async def scenario():
+        async def d(req, value):
+            response = web.StreamResponse(headers={"content-type": "text/event-stream"})
+            await response.prepare(req)
+            if value["rid"] == "id":
+                await response.write(sse({"text": "", "output_ids": [], "meta_info": {
+                    "completion_tokens": 0, "finish_reason": {
+                        "type": "abort", "message": message, "status_code": 503}}}, b"[DONE]"))
+            else:
+                await response.write(sse(
+                    {"text": "a", "output_ids": [101, 102, 103], "prompt_token_ids": value["input_ids"],
+                     "meta_info": {"prompt_tokens": 19, "cached_tokens": 18, "completion_tokens": 3}},
+                    {"text": "b", "output_ids": [104, 105, 106], "meta_info": {
+                        "prompt_tokens": 19, "cached_tokens": 18, "completion_tokens": 6,
+                        "finish_reason": {"type": "length"}}},
+                    b"[DONE]"))
+            return response
+        _, router, placed, gen = resumable_harness()
+        queries = []
+
+        async def migration(req):
+            # As the router: only a D-leg ended by a failed import migrates.
+            query = await req.json()
+            queries.append(query)
+            moved = query.get("abort_message", "").startswith(IMPORT_FAILED_ABORT_PREFIX)
+            return web.json_response({"migrating": moved})
+        router = router | {"/migration": migration}
+        async with harness(decode=d, router=router) as (service, api, base, seen, events):
+            info = (await api.post("/prepare", json=body(stream=True) | {"generation": gen})).json()
+            response = await api.post("/forward_pd", json=plan(info, base))
+            assert response.status_code == 200
+            assert queries == [{"reservation_id": "reserved-id", "abort_message": message}]
+            out = events_of(response.content)
+            assert [x["request_id"] for x in placed] == ["m0-id"]
+            assert [t for e in out for t in e["output_ids"]] == [101, 102, 103, 104, 105, 106]
+            assert out[-1]["meta_info"]["finish_reason"] == {"type": "length"}
+    asyncio.run(scenario())
+
+
+def test_import_failure_abort_prefix_is_one_string_in_engine_tokenizer_and_router():
+    import ast
+    import re
+    from pathlib import Path
+
+    from evolving_infra.router.frontend.forward import IMPORT_FAILED_ABORT_PREFIX
+
+    root = Path(__file__).resolve().parents[2]
+    engine = (root / "evolving_infra/engine/decoupled_engine/srt/disaggregation/symmetric/"
+              "import_queue.py").read_text()
+    router = (root / "evolving_infra/router/core/src/backend/execution.rs").read_text()
+    in_engine = re.search(r'^IMPORT_FAILED_ABORT_PREFIX = ("[^"\n]*")$', engine, re.M)
+    in_router = re.search(r'^pub const IMPORT_FAILED_ABORT_PREFIX: &str = ("[^"\n]*");$', router, re.M)
+    assert in_engine and in_router
+    assert ast.literal_eval(in_engine.group(1)) == json.loads(in_router.group(1)) == IMPORT_FAILED_ABORT_PREFIX
+
+
 @pytest.mark.skipif(not HAS_IMAGE_LAYOUT, reason=NO_IMAGE_LAYOUT)
 def test_image_whose_header_exceeds_the_pixel_limit_is_rejected():
     import base64
@@ -900,7 +973,7 @@ def test_image_whose_header_exceeds_the_pixel_limit_is_rejected():
 
 
 @pytest.mark.skipif(not HAS_IMAGE_LAYOUT, reason=NO_IMAGE_LAYOUT)
-@pytest.mark.parametrize("kind", ["dsv4", "kimi_k25"])
+@pytest.mark.parametrize("kind", ["dsv4", "kimi_k25", "qwen3_5"])
 def test_uploaded_images_go_only_to_p_and_remain_available_for_decode_recovery(kind):
     import base64
     import io
@@ -921,6 +994,8 @@ def test_uploaded_images_go_only_to_p_and_remain_available_for_decode_recovery(k
             "patch_limit_on_one_side": 512, "fixed_output_tokens": None,
             "image_mean": [0.5] * 3, "image_std": [0.5] * 3,
         })
+    if kind == "qwen3_5":
+        image_cfg = image_config({"model_type": "qwen3_5"}, 100, QWEN_PROCESSOR)
 
     async def scenario():
         entered, finish = asyncio.Event(), asyncio.Event()
@@ -961,6 +1036,66 @@ def test_uploaded_images_go_only_to_p_and_remain_available_for_decode_recovery(k
             await delivered(lambda: not service.pd_exchanges)
             assert service.upload_bytes == 0
             assert (await api.post('/image', json=image_req)).status_code == 404
+
+@pytest.mark.skipif(not HAS_IMAGE_LAYOUT, reason=NO_IMAGE_LAYOUT)
+@pytest.mark.parametrize("input_format", ["input_ids", "messages"])
+def test_qwen3_5_frames_expand_to_their_tokens(input_format):
+    """Input: PEAR frames as ids or chat. Output: 256 tokens per frame and the engine's layout."""
+    import base64
+    import io
+    from PIL import Image
+    layout_module = _engine.image_layout()
+    image_cfg = layout_module.image_config({"model_type": "qwen3_5"}, 248056, QWEN_PROCESSOR)
+    frames = []
+    for color in ("red", "blue"):
+        out = io.BytesIO()
+        Image.new("RGB", (512, 512), color).save(out, format="PNG")
+        frames.append("data:image/png;base64," + base64.b64encode(out.getvalue()).decode())
+    ids = [1, 248053, 248056, 248054, 2, 248053, 248056, 248054, 3]
+    if input_format == "input_ids":
+        prepared_input = {"input_ids": ids, "image_data": frames}
+    else:
+        parts = [{"type": "text", "text": "look"}] + [
+            {"type": "image_url", "image_url": {"url": frame}} for frame in frames]
+        prepared_input = {"messages": [{"role": "user", "content": parts}]}
+
+    async def scenario():
+        tokenized = []
+        async with harness(image_config=image_cfg, public_url="http://t", tokens=ids,
+                           tokenized=tokenized) as (service, api, base, seen, events):
+            req = body()
+            req["input"] = prepared_input
+            req["generation"].update(return_logprob=True, top_logprobs_num=5, logprob_start_len=-1)
+            response = await api.post("/prepare", json=req)
+            assert response.status_code == 200, response.text
+            info = response.json()
+            layout, _, cache_ids, _ = layout_module.prepare_image_layout(ids, frames, image_cfg)
+            assert info["prompt_tokens"] == len(cache_ids) == len(ids) - 2 + 2 * 256
+            assert [block["hash"] for block in info["content"]["blocks"]] == reference_hash(cache_ids)
+            if input_format == "messages":
+                (request,) = tokenized
+                urls = [p["image_url"]["url"] for p in request["messages"][0]["content"]
+                        if p["type"] == "image_url"]
+                assert urls == ["https://prepared.invalid/image"] * 2  # no image bytes to the tokenizer
+            else:
+                assert not tokenized
+            forward = {**identity(info), "target": {"transport": "sglang_generate",
+                                                    "endpoint": base + "/p/generate", "config_id": "test"}}
+            assert (await api.post("/forward", json=forward)).status_code == 200
+            sent = next(value for path, value in seen if path == "/p/generate")
+            assert sent["input_ids"] == ids and sent["image_data"] == frames
+            assert sent["prepared_image_layout"] == layout
+            assert (sent["return_logprob"], sent["top_logprobs_num"], sent["logprob_start_len"]) == (True, 5, -1)
+    asyncio.run(scenario())
+
+
+@pytest.mark.skipif(not HAS_IMAGE_LAYOUT, reason=NO_IMAGE_LAYOUT)
+@pytest.mark.parametrize("change", [{"layout_type": "qwen3_6"}, {"max_pixels": 0}, {"extra": 1}])
+def test_an_image_config_that_is_no_layout_stops_the_service(change):
+    image_cfg = _engine.image_layout().image_config({"model_type": "qwen3_5"}, 248056, QWEN_PROCESSOR)
+    with pytest.raises(ValueError, match="image_config"):
+        TokenizerService(config(image_config={**image_cfg, **change}), reference_hash)
+
 
 def test_kv_session_router_metadata_reaches_both_real_http_legs():
     """Input: prepared plan tag. Output: exact tag on both engine uploads, unchanged tokens/salt."""

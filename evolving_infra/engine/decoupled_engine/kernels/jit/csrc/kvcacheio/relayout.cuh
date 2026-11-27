@@ -69,7 +69,8 @@ inline void launch_hicache_relayout_kernel(
     int64_t num_layers,
     int64_t page_size,
     bool use_int32,
-    DLDevice device) {
+    DLDevice device,
+    uint32_t max_blocks = 0) {
   using namespace host;
 
   constexpr uint32_t kRelayoutBlockSize = 256;
@@ -81,7 +82,9 @@ inline void launch_hicache_relayout_kernel(
     return;
   }
 
-  const auto grid = div_ceil(total_vecs, static_cast<uint64_t>(kRelayoutBlockSize));
+  auto grid = div_ceil(total_vecs, static_cast<uint64_t>(kRelayoutBlockSize));
+  // The grid-stride loop still covers each 16-byte vector exactly once.
+  if (max_blocks != 0 && grid > max_blocks) grid = max_blocks;
   RuntimeCheck(
       grid <= std::numeric_limits<uint32_t>::max(), "HiCache staged relayout: CUDA grid size exceeds uint32 range");
   LaunchKernel(static_cast<uint32_t>(grid), kRelayoutBlockSize, device)(kernel, params);

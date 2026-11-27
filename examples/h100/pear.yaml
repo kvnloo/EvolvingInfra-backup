@@ -1,0 +1,79 @@
+# PEAR (Qwen3.8-27B-PEAR: a Qwen3.5 hybrid with 48 GDN and 16 full-attention layers, images) with the
+# DFlash2 drafter on 8-GPU H100 nodes with AWS EFA (p5): two TP4 workers per node.
+# `evolving-infra serve --config` reads it; the Modal harness (modal/pear_stack.py) holds the same
+# settings as constants.
+
+model: /models/Qwen3.8-27B-PEAR
+served_model_name: pear
+page_size: 256
+context_length: 262144
+gpus_per_worker: 4
+engine_args:
+  - --trust-remote-code
+  - --speculative-algorithm=DFLASH
+  - --speculative-draft-model-path=/models/Qwen3.8-27B-DFlash2
+  - --speculative-num-draft-tokens=16           # the 16-node verify tree (SGLANG_PEAR_TREE below)
+  - --mamba-ssm-dtype=float32
+  - --mamba-radix-cache-strategy=extra_buffer   # GDN state cached at every 256-token boundary
+  - --mamba-track-interval=256
+  - --mm-preprocess-cache-size-mb=4096
+  - --image-processor-backend=pil               # images preprocessed on the CPU, not on the first GPU
+  - --mem-fraction-static=0.73                  # ~4,400 MiB free on every H100 under 48 sessions (0.72 with log-probabilities)
+  - --hicache-size=62                           # GB of host KV and GDN state per TP process: 496 GB per node
+  - --hicache-write-policy=write_through
+  - --dist-timeout=1800
+  - --watchdog-timeout=900
+router_args:                   # the paper's copy price, token-count wait and no global queue
+  - --copy-price=4.6
+  - --prefill-wait=tokens
+  - --global-queue=false
+  - --symmetric-pd-no-kv-session-retention    # the engines keep retention off for a model with GDN state
+  - --symmetric-pd-decode-host-return         # D returns a turn's output (KV and tail GDN state) to P's host tier
+engine_env:
+  MOONCAKE_PROTOCOL: efa       # Mooncake's EFA transport (docker/README.md); rdma on InfiniBand / RoCE
+  # FI_LOG_LEVEL stays unset: libfabric then logs nothing. Set it to warn only to diagnose EFA: warn also
+  # prints a warning for every transfer address libfabric's CUDA code looks up on a thread without a
+  # CUDA context. A name libfabric does not know, such as error, counts as warn.
+  FI_EFA_ENABLE_SHM_TRANSFER: 0  # no shared-memory path between the engines of a node: 0.02 GB/s with it
+  # The engine's HTTP server closes a keep-alive connection after 120 idle seconds instead of 5: longer
+  # than reqwest's 90 s idle pool in the router's load polls, so no poll is sent on a closed connection.
+  SGLANG_TIMEOUT_KEEP_ALIVE: 120
+  # The final PEAR switches: DFlash2 tree verify with kernel B, keyed sampler, batch-wide verify budget,
+  # calibrated scoring table, bf16 verify logits, FlashAttention-3 scheduling metadata computed once,
+  # draft vocabulary subset, fused QK norm, RoPE and gate view.
+  SGLANG_PEAR_TREE: ddtree
+  SGLANG_PEAR_TREE_GDN: b
+  SGLANG_PEAR_KEYED_SAMPLER: 1
+  SGLANG_PEAR_VERIFY_BUDGET: "10:x16;64:x8"
+  SGLANG_PEAR_TREE_CALIB: 1
+  SGLANG_PEAR_VERIFY_LOGITS_BF16: 1
+  SGLANG_PEAR_FA3_SCHED_ONCE: 1
+  SGLANG_PEAR_DRAFT_VOCAB_SIZE: 98304
+  SGLANG_PEAR_QK_NORM_ROPE_GATE_VIEW: 1
+  # GDN cache rules (docs/configuration.md), sized for 288 robots on 32 engines (24P8D): 2 x 288 / 32
+  # texts per engine on the GPU, 288 / 8 on a D's host tier, 41,183 tokens each (the development set's
+  # mean prompt per turn).
+  SGLANG_PEAR_GDN_CACHE: 1
+  SGLANG_PEAR_GDN_POOL_CACHED_TEXTS: 18
+  SGLANG_PEAR_GDN_POOL_AVG_TEXT_LEN: 41183
+  SGLANG_PEAR_GDN_HOST_CACHED_TEXTS: 36
+  SGLANG_PEAR_GDN_HOST_AVG_TEXT_LEN: 41183
+frontend:                      # prepared image requests (evolving_infra/router/frontend/README.md)
+  image_config:
+    layout_type: qwen3_5
+    image_token_id: 248056
+    patch_size: 16
+    merge_size: 2
+    temporal_patch_size: 2
+    min_pixels: 65536
+    max_pixels: 16777216
+    image_mean: [0.5, 0.5, 0.5]
+    image_std: [0.5, 0.5, 0.5]
+  max_body_bytes: 268435456      # a turn carries every frame of its episode so far
+  max_response_bytes: 67108864
+  max_staging_bytes: 17179869184
+  ttl_seconds: 3600
+  request_timeout_seconds: 7200
+planner:
+  prefill_shape_prior: pear-qwen38-27b-h100-tp4
+  cold_start_max_wait_secs: 1    # learn from the start of the replay

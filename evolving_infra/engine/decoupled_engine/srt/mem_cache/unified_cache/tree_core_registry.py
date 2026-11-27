@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Callable, Optional
 import torch
 
 from decoupled_engine.srt.environ import envs
+from decoupled_engine.srt.mem_cache.unified_cache import pear_gdn_policy
 from decoupled_engine.srt.mem_cache.unified_cache.component_type import ComponentType
 
 if TYPE_CHECKING:
@@ -77,6 +78,10 @@ def _rust_fallback_reason(params: CacheInitParams) -> Optional[str]:
     ei_reason = _ei_python_tree_core_reason(params)
     if ei_reason is not None:
         return ei_reason
+    if pear_gdn_policy.enabled() and params.tree_components is not None and (
+        ComponentType.MAMBA in params.tree_components
+    ):
+        return "the PEAR GDN cache rules (SGLANG_PEAR_GDN_CACHE) require the Python TreeCore"
     if params.enable_session_radix_cache:
         return "session-aware caching requires the Python TreeCore"
     if params.tree_components is not None and set(params.tree_components) - {

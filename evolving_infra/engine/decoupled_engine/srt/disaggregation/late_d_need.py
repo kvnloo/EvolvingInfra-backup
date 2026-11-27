@@ -63,6 +63,31 @@ AGED_RELEASED = 0  # aged head whose hold-back window (AGED_BLOCK_S) is over
 AGED_ON = 1  # refused for >= AGE_S (a head: its window not started or running)
 AGED_NONE = 2  # neutral: not aged, launched, bound, or a non-zero rank
 AGING_STATS_EVERY_S = 60.0
+# A park-gate refusal repeats on every scheduler pass while its request waits (1.5 million lines in
+# 18 minutes of one P under the PEAR replay): TP rank 0 writes at most one gate_skip line per refusal
+# reason every GATE_SKIP_LOG_S seconds, with the refusals since its previous line and the values of
+# the latest refusal.
+GATE_SKIP_LOG_S = 10.0
+
+
+class EveryInterval:
+    """At most one log line per key every `interval_s` seconds. `due(key)` counts one event and
+    returns the number of events since the previous line when a line is due now (then counting
+    restarts), else 0."""
+
+    def __init__(self, interval_s, clock=time.monotonic):
+        self.interval_s, self.clock = interval_s, clock
+        self._last = {}
+        self._count = Counter()
+
+    def due(self, key):
+        self._count[key] += 1
+        now = self.clock()
+        last = self._last.get(key)
+        if last is not None and now - last < self.interval_s:
+            return 0
+        self._last[key] = now
+        return self._count.pop(key)
 
 
 def park_aging_enabled():
@@ -248,16 +273,27 @@ class NeedAdmissionMixin:
                         if self._late_d_need_rank0():
                             logger.info("LATE_D_NEED aged_hold rid=%s wait_s=%.3f class=%s",
                                         req.rid, self._late_d_wait_s(req), cls)
-                logger.info("LATE_D_NEED gate_skip rid=%s need=%d prefix=%d unbound=%d reserve=%d "
-                            "rem=%d evictable=%d class=%s cap=%.3f head=%d",
-                            req.rid, need, prefix, self._late_d_need_unbound,
-                            self._late_d_need_reserve, adder.rem_total_tokens, evictable, cls,
-                            cap, int(is_head))
+                count = self._late_d_gate_skip_log().due(cls)
+                if count and self._late_d_need_rank0():
+                    logger.info("LATE_D_NEED gate_skip count=%d window_s=%g rid=%s need=%d prefix=%d "
+                                "unbound=%d reserve=%d rem=%d evictable=%d class=%s cap=%.3f head=%d",
+                                count, GATE_SKIP_LOG_S, req.rid, need, prefix,
+                                self._late_d_need_unbound, self._late_d_need_reserve,
+                                adder.rem_total_tokens, evictable, cls, cap, int(is_head))
             else:
-                logger.info("LATE_D_NEED gate_skip rid=%s need=%d prefix=%d unbound=%d reserve=%d",
-                            req.rid, need, prefix, self._late_d_need_unbound,
-                            self._late_d_need_reserve)
+                count = self._late_d_gate_skip_log().due("gate_skip")
+                if count and self._late_d_need_rank0():
+                    logger.info("LATE_D_NEED gate_skip count=%d window_s=%g rid=%s need=%d prefix=%d "
+                                "unbound=%d reserve=%d",
+                                count, GATE_SKIP_LOG_S, req.rid, need, prefix,
+                                self._late_d_need_unbound, self._late_d_need_reserve)
         return not ok
+
+    def _late_d_gate_skip_log(self):
+        log = getattr(self, "_late_d_gate_skip_every", None)
+        if log is None:
+            log = self._late_d_gate_skip_every = EveryInterval(GATE_SKIP_LOG_S)
+        return log
 
     def late_d_need_admitted(self, req):
         if not self.late_d_need_enabled() or not req.pending_bootstrap:

@@ -320,6 +320,14 @@ pub struct ExecutionEvent {
     pub engine_abort: Option<String>,
 }
 
+/// Abort message prefix of a D-leg its engine ended because the KV import failed
+/// (late D). The tokenizer sends such a message with its migration query, and
+/// [`Executions::migrate_failed_import`] moves the D-leg to a new pair. The engine
+/// (`decoupled_engine/srt/disaggregation/symmetric/import_queue.py`) and the tokenizer
+/// (`evolving_infra/router/frontend/forward.py`) hold the same string; a test in
+/// `tests/frontend/test_distributed_tokenizer_pd.py` checks that the three are equal.
+pub const IMPORT_FAILED_ABORT_PREFIX: &str = "symmetric P/D import failed: ";
+
 /// Engine abort messages that end a symmetric prefill: SGLang answers such an
 /// abort with HTTP 503 (late D) where an ordinary prefill abort is HTTP 200
 /// with `finish_reason` abort.
@@ -379,7 +387,8 @@ struct Execution {
     prompt_tokens: u64,
     prefill_usage: Option<LegUsage>,
     decode_usage: Option<LegUsage>,
-    /// The D-leg was aborted to move it off a worker draining toward prefill.
+    /// The D-leg was aborted to move it off a worker draining toward prefill,
+    /// or its engine ended it because its KV import failed.
     migrating: bool,
     /// The P-leg's placement cost entry (`--symmetric-pd-p-select cost-function`). It
     /// follows the P-leg like `ledger`: dispatched on upload, finished on
@@ -1254,7 +1263,41 @@ impl Executions {
         }
         targets
     }
-    /// Whether an execution's D-leg was aborted by [`Self::migrate_decode`].
+    /// Move to a new pair a D-leg whose engine ended it because its KV import
+    /// failed (an abort message starting with [`IMPORT_FAILED_ABORT_PREFIX`]).
+    ///
+    /// # Inputs
+    /// `reservation` identifies the execution; `token` is its callback credential.
+    ///
+    /// # Outputs
+    /// Marks the active execution migrating when its plan is claimed and its D-leg
+    /// has not ended, so the tokenizer resumes the request on a newly placed pair as
+    /// after [`Self::migrate_decode`], and returns the execution's flag; an ended
+    /// D-leg keeps its flag. A late-D bind need not have arrived: the tokenizer binds
+    /// the candidate whose import failed and asks at once, so the query can overtake
+    /// the `bound` event. An error for an unknown execution or a wrong credential, as
+    /// [`Self::migration_status`].
+    pub fn migrate_failed_import(&self, reservation: &str, token: &str) -> Result<bool, String> {
+        {
+            let mut records = self.records.lock();
+            if let Some(x) = records.active.get_mut(reservation) {
+                if x.token != token {
+                    return Err("invalid credentials".into());
+                }
+                if x.claimed && !x.terminal[1] && !x.not_submitted[1] {
+                    if !x.migrating {
+                        tracing::info!(target: "symmetric_pd", rid = %x.rid, worker = %x.workers[1],
+                            "D-leg ended by a failed KV import migrates to a new pair");
+                    }
+                    x.migrating = true;
+                }
+                return Ok(x.migrating);
+            }
+        }
+        self.migration_status(reservation, token)
+    }
+    /// Whether an execution's D-leg was aborted by [`Self::migrate_decode`] or
+    /// moved by [`Self::migrate_failed_import`].
     ///
     /// # Inputs
     /// `reservation` identifies the execution; `token` is its callback credential.
@@ -1577,6 +1620,40 @@ mod tests {
             "kept by the tombstone"
         );
         assert!(e.migration_status("other", "secret").is_err());
+    }
+    #[test]
+    fn failed_import_migrates_only_a_d_leg_that_has_not_ended() {
+        let (e, _s) = fixture();
+        assert_eq!(
+            e.migrate_failed_import("r", "secret"),
+            Ok(false),
+            "an unclaimed plan has no D-leg to move"
+        );
+        e.event(&ev(Leg::Prefill, LegState::Claimed), "secret")
+            .unwrap();
+        assert!(e.migrate_failed_import("r", "wrong").is_err());
+        assert!(e.migrate_failed_import("other", "secret").is_err());
+        assert_eq!(e.migrate_failed_import("r", "secret"), Ok(true));
+        assert_eq!(e.migration_status("r", "secret"), Ok(true));
+
+        // A late-D request whose `bound` event has not arrived yet moves too.
+        let (e, _s, _late, _ws) = late_fixture();
+        e.event(&ev(Leg::Prefill, LegState::Claimed), "secret")
+            .unwrap();
+        assert_eq!(e.migrate_failed_import("r", "secret"), Ok(true));
+
+        let (e, _s) = fixture();
+        e.event(&ev(Leg::Prefill, LegState::Claimed), "secret")
+            .unwrap();
+        let mut ended = ev(Leg::Decode, LegState::Failed);
+        ended.terminal_response = true;
+        e.event(&ended, "secret").unwrap();
+        assert_eq!(
+            e.migrate_failed_import("r", "secret"),
+            Ok(false),
+            "a D-leg that already ended is not moved"
+        );
+        assert_eq!(e.migration_status("r", "secret"), Ok(false));
     }
     #[test]
     fn decode_population_separates_p_supply_unknown_and_unclaimed() {

@@ -39,6 +39,7 @@ import zmq
 
 from decoupled_engine.srt.disaggregation.pull import protocol as wire
 from decoupled_engine.srt.disaggregation.pull.api import (
+    READ_FAILED_QUIESCENT,
     ChunkReady,
     FinalMeta,
     ImportMark,
@@ -77,6 +78,66 @@ REASON_LAYOUT = "layout_mismatch"
 REASON_INCOMPLETE = "incomplete"
 
 _ACTIVE = (TransferState.WAITING, TransferState.TRANSFERRING)
+
+# A READ that failed with none of its transfers still in flight (READ_FAILED_QUIESCENT) is
+# issued again after each of these pauses before the import fails: a transport refuses work
+# while its queue to the owner is full (Mooncake TCP: MC_TCP_MAX_QUEUED_TRANSFERS_PER_PEER),
+# and the queue drains. A failed import releases its pages and the request falls back.
+_QUIESCENT_READ_PAUSES_S = (0.05, 0.2, 0.5, 1.0)
+# How often the IO thread asks the transport whether a quarantined READ stopped.
+_QUARANTINE_CHECK_S = 0.5
+
+
+def _read_with_retries(read: Callable[[], int], pauses=_QUIESCENT_READ_PAUSES_S,
+                       sleep: Callable[[float], None] = time.sleep,
+                       cancelled: Callable[[], bool] = lambda: False) -> int:
+    """``read()`` once, and again after each pause while it fails quiescently and
+    ``cancelled()`` (an abort of the import) is False."""
+    rc = read()
+    for pause in pauses:
+        if rc != READ_FAILED_QUIESCENT or cancelled():
+            break
+        sleep(pause)
+        rc = read()
+    return rc
+
+
+FAULT_FAIL = "fail"
+FAULT_TIMEOUT = "timeout"
+
+
+class _ReadFaults:
+    """Tests only: the fault injected into one READ (SGLANG_TEST_PULL_READ_FAIL_RATE and
+    SGLANG_TEST_PULL_READ_TIMEOUT_RATE). ``draw()`` returns FAULT_FAIL with the first
+    probability, FAULT_TIMEOUT with the second, else None."""
+
+    def __init__(self, fail_rate: float, timeout_rate: float, rng=None) -> None:
+        import random
+
+        self.fail_rate = max(0.0, float(fail_rate))
+        self.timeout_rate = max(0.0, float(timeout_rate))
+        self._rng = rng if rng is not None else random.Random()
+        self._lock = threading.Lock()
+
+    @classmethod
+    def from_env(cls) -> "_ReadFaults":
+        return cls(envs.SGLANG_TEST_PULL_READ_FAIL_RATE.get(),
+                   envs.SGLANG_TEST_PULL_READ_TIMEOUT_RATE.get())
+
+    @property
+    def enabled(self) -> bool:
+        return self.fail_rate > 0 or self.timeout_rate > 0
+
+    def draw(self) -> Optional[str]:
+        if not self.enabled:
+            return None
+        with self._lock:
+            u = self._rng.random()
+        if u < self.fail_rate:
+            return FAULT_FAIL
+        if u < self.fail_rate + self.timeout_rate:
+            return FAULT_TIMEOUT
+        return None
 
 
 class _Import:
@@ -231,7 +292,22 @@ class ReaderPlane:
         self._history: OrderedDict[int, Dict[str, Any]] = OrderedDict()
         self.stats_ready = 0
         self.stats_failed = 0
+        # Imports whose READ failed without proof that its transfers stopped,
+        # and those of them whose transport fence later said so.
+        self.stats_quarantined = 0
+        self.stats_quarantine_recovered = 0
+        self._quarantined: Dict[int, Tuple[Any, Any]] = {}
+        self._quarantine_checked_mono = 0.0
         self.stats_bytes_read = 0
+        # Tests only: injected READ faults (SGLANG_TEST_PULL_READ_*_RATE) and their counts.
+        self._faults = _ReadFaults.from_env()
+        self.stats_faults_injected = {FAULT_FAIL: 0, FAULT_TIMEOUT: 0}
+        if self._faults.enabled:
+            logger.warning(
+                "pull reader: injecting READ faults (tests only): fail=%.4f timeout=%.4f",
+                self._faults.fail_rate,
+                self._faults.timeout_rate,
+            )
 
         self._stop = threading.Event()
         self._started = threading.Event()
@@ -327,6 +403,28 @@ class ReaderPlane:
             return "unknown_transfer"
         with imp.lock:
             return imp.reason
+
+    def request_abort(self, transfer_id: int, reason: str) -> None:
+        """End the import ABORTED without waiting: its READs in flight finish on the
+        transfer threads (a quarantined one when its transport fence says so), and
+        poll() reports ABORTED once none is left. No-op for an import that ended."""
+        with self._mutex:
+            imp = self._imports.get(transfer_id)
+        if imp is not None:
+            self._request_terminal(imp, TransferState.ABORTED, reason)
+
+    def stopping_reason(self, transfer_id: int) -> Optional[str]:
+        """Why an import that will not become READY is still in progress: the reason of
+        the failure or abort requested while a READ is in flight (a quarantined READ, an
+        abort the scheduler asked for). None when no such request is pending."""
+        with self._mutex:
+            imp = self._imports.get(transfer_id)
+        if imp is None:
+            return None
+        with imp.lock:
+            if imp.state in _ACTIVE and imp.pending_terminal is not None:
+                return imp.pending_terminal[1]
+            return None
 
     def abort_import(self, transfer_id: int, reason: str) -> None:
         with self._mutex:
@@ -506,17 +604,63 @@ class ReaderPlane:
             assert imp.inflight >= 0
         self._finish_pending(imp)
 
-    def _quarantine(self, imp: _Import, reason: str) -> None:
+    def _quarantine(self, imp: _Import, reason: str, fence: Any = None) -> None:
         # Retain the in-flight reservation and both sides' pages. No terminal
-        # state or ABORT acknowledgement may escape without a transport fence.
-        # Recovery requires coordinated worker teardown, not a longer timer.
+        # state or ABORT acknowledgement may escape without a transport fence:
+        # the READ stays counted in flight. With a fence (the batch the
+        # transport kept), _recover_quarantined ends the READ once the
+        # transport reports none of its transfers moving data; without one the
+        # pages stay until the worker is torn down.
         with imp.lock:
             imp.timeline["quarantined_at"] = time.time()
             imp.timeline["reason"] = reason
+        with self._mutex:
+            self.stats_quarantined += 1
+            if fence is not None:
+                self._quarantined[imp.mark.transfer_id] = (imp, fence)
         self._request_terminal(imp, TransferState.FAILED, reason)
         logger.error(
-            "pull reader: transfer %d quarantined: %s", imp.mark.transfer_id, reason
+            "pull reader: transfer %d quarantined (%s): %s; quarantined %d, recovered %d",
+            imp.mark.transfer_id,
+            "transport fence kept" if fence is not None else "no transport fence",
+            reason,
+            self.stats_quarantined,
+            self.stats_quarantine_recovered,
         )
+
+    def _recover_quarantined(self, now: float) -> None:
+        """End the READ of each quarantined import whose transport fence says
+        none of its transfers still moves data: the import then concludes FAILED
+        like a quiescent failure (pages and reservation released, ABORT to the
+        owner, the scheduler's vote fails it on every rank). Checked at most
+        every _QUARANTINE_CHECK_S on the IO thread."""
+        if now - self._quarantine_checked_mono < _QUARANTINE_CHECK_S:
+            return
+        self._quarantine_checked_mono = now
+        with self._mutex:
+            held = list(self._quarantined.items())
+        for transfer_id, (imp, fence) in held:
+            try:
+                if not self._engine.fence_quiescent(fence):
+                    continue
+                self._engine.release_fence(fence)
+            except Exception:
+                logger.warning(
+                    "pull reader: fence check of transfer %d failed", transfer_id,
+                    exc_info=True,
+                )
+                continue
+            with self._mutex:
+                self._quarantined.pop(transfer_id, None)
+                self.stats_quarantine_recovered += 1
+            logger.warning(
+                "pull reader: transfer %d recovered from quarantine: its READ "
+                "stopped; quarantined %d, recovered %d",
+                transfer_id,
+                self.stats_quarantined,
+                self.stats_quarantine_recovered,
+            )
+            self._read_finished(imp)
 
     def snapshot(self) -> Dict[str, Any]:
         """Introspection for /server_info (symmetric_pd.reader)."""
@@ -538,6 +682,10 @@ class ReaderPlane:
                 "import_count": len(live),
                 "ready_total": self.stats_ready,
                 "failed_total": self.stats_failed,
+                "quarantined_total": self.stats_quarantined,
+                "quarantine_recovered_total": self.stats_quarantine_recovered,
+                "quarantined_now": len(self._quarantined),
+                "faults_injected": dict(self.stats_faults_injected),
                 "bytes_read_total": self.stats_bytes_read,
                 "tier_served": dict(self.stats_tier_served),
                 "send_dropped": self.stats_send_dropped,
@@ -603,6 +751,41 @@ class ReaderPlane:
         )
         self._pool.submit(self._read_chunk, imp, chunk, local_pages, owner_reg)
 
+    def _read(self, imp: _Import, session: str, plan) -> int:
+        """One READ of ``plan`` (local pointers, remote pointers, lengths) with its
+        retries, which stop once the import's end was requested. Tests only: the fault
+        injected into it instead (SGLANG_TEST_PULL_READ_*_RATE). An injected failure
+        returns READ_FAILED_QUIESCENT without moving data; an injected timeout submits
+        the READ without waiting and raises ReadNotQuiescentError with its batch as the
+        fence, which quarantines the import until the batch ends."""
+        fault = self._faults.draw()
+        fence = None
+        if fault == FAULT_TIMEOUT:
+            submit = getattr(self._engine, "batch_read_async", None)
+            fence = submit(session, *plan) if submit is not None else None
+            if fence is None:
+                fault = None  # nothing was submitted: read as usual
+        if fault is not None:
+            with self._mutex:
+                self.stats_faults_injected[fault] += 1
+            logger.warning(
+                "pull reader: transfer %d (%s) READ fault injected: %s",
+                imp.mark.transfer_id,
+                imp.req_id,
+                fault,
+            )
+            if fault == FAULT_TIMEOUT:
+                raise ReadNotQuiescentError("injected READ timeout", fence=fence)
+            return READ_FAILED_QUIESCENT
+
+        def cancelled() -> bool:
+            with imp.lock:
+                return imp.pending_terminal is not None
+
+        return _read_with_retries(
+            lambda: self._engine.batch_read(session, *plan), cancelled=cancelled
+        )
+
     def _read_chunk(
         self,
         imp: _Import,
@@ -636,13 +819,9 @@ class ReaderPlane:
             # touches (M4 load quarantine: clean pages only, alloc_import).
             # xfer.read_call: the binding's list conversion, submit and wait.
             with phase("xfer.read_call"):
-                rc = (
-                    self._engine.batch_read(owner_reg.session_id, *plan)
-                    if plan[2]
-                    else 0
-                )
+                rc = self._read(imp, owner_reg.session_id, plan) if plan[2] else 0
         except ReadNotQuiescentError as e:
-            self._quarantine(imp, str(e))
+            self._quarantine(imp, str(e), getattr(e, "fence", None))
             return
         except wire.ProtocolError as e:
             rc = None
@@ -765,16 +944,13 @@ class ReaderPlane:
                     final=final,
                     local_aux_index=int(imp.mark.local_aux_index),
                     local_state_indices=imp.mark.local_state_indices,
+                    local_gdn_checkpoint_slot=imp.mark.local_gdn_checkpoint_slot,
                     local=self._registration,
                     remote=owner_reg,
                 )
-                rc = (
-                    self._engine.batch_read(owner_reg.session_id, *plan)
-                    if plan[2]
-                    else 0
-                )
+                rc = self._read(imp, owner_reg.session_id, plan) if plan[2] else 0
         except ReadNotQuiescentError as e:
-            self._quarantine(imp, str(e))
+            self._quarantine(imp, str(e), getattr(e, "fence", None))
             return
         except wire.ProtocolError as e:
             self._fail(imp, f"{REASON_LAYOUT}:{e}")
@@ -831,6 +1007,7 @@ class ReaderPlane:
                 now = time.monotonic()
                 self._request_registrations(now)
                 self._expire_imports(now)
+                self._recover_quarantined(now)
                 self._expire_early(now)
                 self._drain_replay()
                 self._flush_outbound(pushes)
@@ -1199,6 +1376,7 @@ def _final_plan(
     local_state_indices: Dict[str, List[int]],
     local: Registration,
     remote: Registration,
+    local_gdn_checkpoint_slot: Optional[int] = None,
 ) -> Tuple[List[int], List[int], List[int]]:
     lp_all, rp_all, ln_all = wire.build_item_read_plan(
         local=local.aux,
@@ -1226,6 +1404,19 @@ def _final_plan(
             lp_all += lp
             rp_all += rp
             ln_all += ln
+    if local_gdn_checkpoint_slot is not None and final.gdn_checkpoint is not None:
+        from decoupled_engine.srt.disaggregation.base.conn import StateType
+
+        pool = str(StateType.MAMBA)
+        if pool not in local.states or pool not in remote.states:
+            raise wire.ProtocolError("GDN checkpoint state pool missing")
+        lp, rp, ln = wire.build_item_read_plan(
+            local=local.states[pool], remote=remote.states[pool],
+            local_index=local_gdn_checkpoint_slot, remote_index=final.gdn_checkpoint[1],
+        )
+        lp_all += lp
+        rp_all += rp
+        ln_all += ln
     return lp_all, rp_all, ln_all
 
 

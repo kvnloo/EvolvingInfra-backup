@@ -16,6 +16,7 @@ import json
 import logging
 import math
 import time
+from types import SimpleNamespace
 
 import aiohttp
 
@@ -224,10 +225,12 @@ class CompletionStream:
             raise
 
     def convert(self, value: dict):
-        from openai.types import Completion
-        from openai.types.completion_choice import CompletionChoice
-        from openai.types.completion_usage import CompletionUsage
+        """One completion chunk with the attributes Trie reads.
 
+        A plain object, not an OpenAI model: building one model per streamed chunk cost the
+        client about 55 us of CPU, as much as the /generate transport of the baseline spends
+        on a whole chunk. Usage is attached when the generation finishes (Trie keeps the last).
+        """
         if not isinstance(value, dict) or "error" in value:
             raise ValueError("native generation returned an error")
         meta = value.get("meta_info")
@@ -264,24 +267,21 @@ class CompletionStream:
                 raise ValueError("native generation aborted or has unsupported finish reason")
             finish = reason["type"]
             self.saw_terminal = True
-        choice = {"index": 0, "text": delta_text, "token_ids": delta_ids,
-                  "finish_reason": finish, "logprobs": None}
-        if prompt_ids is not None and first_prompt:
-            choice["prompt_token_ids"] = prompt_ids
-        # OpenAI's wire parser also uses unchecked construction for streaming
-        # CompletionChoice: its annotation excludes the legitimate interim
-        # finish_reason=None. Validate native values above instead of inventing
-        # a terminal reason to satisfy that nonstreaming annotation.
-        return Completion.model_construct(**{
-            "id": self.rid, "object": "text_completion", "created": int(time.time()),
-            "model": self.config.model_name,
-            "choices": [CompletionChoice.model_construct(**choice)],
-            "usage": CompletionUsage.model_validate({"prompt_tokens": counts["prompt_tokens"],
-                      "completion_tokens": counts["completion_tokens"],
-                      "total_tokens": counts["prompt_tokens"] + counts["completion_tokens"],
-                      "prompt_tokens_details": {"cached_tokens": counts["cached_tokens"]}}),
-            "sglext": {"cached_tokens_details": meta.get("cached_tokens_details")},
-        })
+        choice = SimpleNamespace(index=0, text=delta_text, token_ids=delta_ids, finish_reason=finish,
+                                 logprobs=None,
+                                 prompt_token_ids=prompt_ids if prompt_ids is not None and first_prompt else None)
+        usage = sglext = None
+        if finish is not None:
+            from openai.types.completion_usage import CompletionUsage
+
+            usage = CompletionUsage.model_validate({
+                "prompt_tokens": counts["prompt_tokens"], "completion_tokens": counts["completion_tokens"],
+                "total_tokens": counts["prompt_tokens"] + counts["completion_tokens"],
+                "prompt_tokens_details": {"cached_tokens": counts["cached_tokens"]}})
+            sglext = {"cached_tokens_details": meta.get("cached_tokens_details")}
+        return SimpleNamespace(id=self.rid, object="text_completion", created=int(time.time()),
+                               model=self.config.model_name, choices=[choice], usage=usage, sglext=sglext,
+                               model_extra=None)
 
 
 class ReplayAdapter:

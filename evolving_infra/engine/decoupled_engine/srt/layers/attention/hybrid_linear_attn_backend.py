@@ -84,6 +84,12 @@ class MambaAttnBackendBase(AttentionBackend):
         self.device = model_runner.device
         self.topk = get_spec().speculative_eagle_topk or 0
         self.is_draft_worker = model_runner.is_draft_worker
+        if not self.is_draft_worker:
+            from decoupled_engine.srt.speculative.pear_tree import tree_enabled
+
+            if tree_enabled():
+                # A DFlash2 tree verify (SGLANG_PEAR_TREE) takes the tree links.
+                self.topk = max(self.topk, 2)
         self.req_to_token_pool: HybridReqToTokenPool = model_runner.req_to_token_pool
         self.token_to_kv_pool = model_runner.token_to_kv_pool
         self.enable_unified_memory = get_memory().enable_unified_memory
@@ -1518,8 +1524,15 @@ class HybridLinearAttnBackend(AttentionBackend):
         mamba_steps_to_track: Optional[torch.Tensor],
         model,
         req_pool_indices: Optional[torch.Tensor] = None,
+        tree_path: Optional[torch.Tensor] = None,
+        tree_accept_len: Optional[torch.Tensor] = None,
+        tree_track_depth: Optional[torch.Tensor] = None,
     ):
-        """Commit accepted Mamba states; PP rows identify the delayed batch."""
+        """Commit accepted Mamba states; PP rows identify the delayed batch.
+
+        A tree verify (SGLANG_PEAR_TREE) passes the accepted path per request (node per
+        depth), its accepted drafts, and for requests that cross a track boundary the
+        depth of the boundary (-1 elsewhere); ``last_correct_step_indices`` is the leaf."""
         request_number = last_correct_step_indices.shape[0]
         src_indices_raw = None
         if pp_spec_stable_rows_enabled() and req_pool_indices is not None:
@@ -1546,6 +1559,20 @@ class HybridLinearAttnBackend(AttentionBackend):
 
         req_pool = self.linear_attn_backend.req_to_token_pool
         mamba_caches = req_pool.get_speculative_mamba2_params_all_layers()
+
+        if tree_path is not None:
+            assert src_indices_raw is None, "tree verify needs batch-position scratch rows"
+            self.linear_attn_backend.pear_tree_commit(
+                mamba_caches=mamba_caches,
+                state_indices=state_indices_tensor,
+                leaf=last_correct_step_indices,
+                path=tree_path,
+                accept_len=tree_accept_len,
+                track_indices=mamba_track_indices,
+                track_depth=tree_track_depth,
+                track_steps=mamba_steps_to_track,
+            )
+            return
 
         # ReplaySSM-KDA: the accepted drafts live in the per-slot ring (written
         # during verify); no intermediate_ssm is allocated. Replay the accepted

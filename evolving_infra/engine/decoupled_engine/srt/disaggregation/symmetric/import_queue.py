@@ -45,8 +45,10 @@ from decoupled_engine.srt.disaggregation.pull.api import (
 from decoupled_engine.srt.disaggregation.symmetric import consensus as _consensus
 from decoupled_engine.srt.disaggregation.symmetric.consensus import RankConsensus
 from decoupled_engine.srt.disaggregation.symmetric.export_table import (
-    POOL_STATE,
+    POOL_MAMBA,
+    STATE_POOLS,
     dst_pages_for_range,
+    gdn_tracking_slot,
     page_floor,
     swa_tail_start,
 )
@@ -64,6 +66,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 IMPORT_TIMEOUT = "import waiting timeout"
+# Reader states poll() reports only once none of the import's READs is in flight.
+_READS_STOPPED = (TransferState.READY, TransferState.FAILED, TransferState.ABORTED)
 
 
 class ImportPreallocRetry(Exception):
@@ -71,6 +75,16 @@ class ImportPreallocRetry(Exception):
 
 
 IMPORT_PEER_FAILED = "import failed on a peer TP rank"
+# The client aborted a request whose import is under way (abort_matching).
+IMPORT_CLIENT_ABORT = "aborted by client"
+# Abort message prefix of a D-leg that late D ended because its import failed. The
+# distributed tokenizer sends the D-leg's abort message with its /symmetric_pd/migration
+# query; the router answers that a D-leg aborted with this prefix migrates, and the
+# tokenizer resumes the request on a new P/D pair. The tokenizer
+# (evolving_infra/router/frontend/forward.py) and the router
+# (evolving_infra/router/core/src/backend/execution.rs) hold the same string;
+# tests/frontend/test_distributed_tokenizer_pd.py checks that the three are equal.
+IMPORT_FAILED_ABORT_PREFIX = "symmetric P/D import failed: "
 
 # Late D walk: the admission dimensions of a late
 # import, in the order of ImportQueue._late_need_and_budgets, and the misses
@@ -178,7 +192,7 @@ def mark_reused_pages(
     """Replace the local page indices that cover tokens [token_start,
     min(skip_before, token_end)) with -1 (per pool, proportionally to the
     pool's pages-per-token; exact when `skip_before` is page-aligned). State
-    rows (POOL_STATE) are FINAL items, never chunk pages, and are left alone."""
+    rows (STATE_POOLS) are FINAL items, never chunk pages, and are left alone."""
     cut = min(max(skip_before - token_start, 0), token_end - token_start)
     if cut <= 0:
         return pages
@@ -186,7 +200,7 @@ def mark_reused_pages(
     out: Dict[str, Sequence[int]] = {}
     for pool, lst in pages.items():
         n = len(lst)
-        if pool == POOL_STATE or n == 0 or span <= 0:
+        if pool in STATE_POOLS or n == 0 or span <= 0:
             out[pool] = lst
             continue
         k = (cut * n) // span
@@ -219,6 +233,10 @@ class ImportEntry(msgspec.Struct, kw_only=True):
     transfer_id: int
     added_at: float
     admitted_at: Optional[float] = None
+    # Set on every rank in the same tick once the ranks agreed to end an active import
+    # (a failure, a timeout or a client abort): its READs were asked to stop, and the
+    # import keeps its pages until every rank reports them stopped.
+    ending_reason: Optional[str] = None
     # Prefix tokens admission started loading back from the host tier.
     host_loaded_tokens: int = 0
     # The owner's FinalMeta as _commit read it (pull.api.FinalMeta). pop_ready
@@ -317,6 +335,9 @@ class ImportQueue:
         )
         self.stats_prefix_reuse_requests = 0
         self.stats_prealloc_retries = 0
+        # Imports held because some TP rank had no free GDN state slots for the
+        # request row even after evicting cached states (_reserve_state_slots).
+        self.stats_state_slot_holds = 0
         self.stats_prefix_reuse_tokens = 0
         self.stats_imported_tokens = 0
         self.stats_swa_tail_requests = 0
@@ -1216,6 +1237,8 @@ class ImportQueue:
             req._decode_prefix_match_observation = None
             req._symmetric_l2_admission_observation = None
             req.sched_trace_decode_prefix_observation = None
+        with phase("sym.import.prealloc.state_slots"):
+            self._reserve_state_slots(req)
         req_pool_indices = self.req_to_token_pool.alloc([req])
         assert (
             req_pool_indices is not None
@@ -1413,6 +1436,10 @@ class ImportQueue:
             req.metadata_buffer_index if req.metadata_buffer_index >= 0 else None
         )
         mark.local_state_indices = self._local_state_indices(req, fill_len)
+        if getattr(getattr(self.tree_cache, "tree_core", None), "pear_gdn", False):
+            mark.local_gdn_checkpoint_slot = gdn_tracking_slot(
+                self.req_to_token_pool, req, req.kv.mamba_next_track_idx
+            )
         if observe_prefix:
             matched = req._decode_prefix_match_observation
             req.sched_trace_decode_prefix_observation = {
@@ -1432,6 +1459,29 @@ class ImportQueue:
                 "local_restore_admission": req._symmetric_l2_admission_observation,
             }
         return host_loaded
+
+    def _reserve_state_slots(self, req: Req) -> None:
+        """Free GDN (Mamba) state slots for the request row before _prealloc
+        takes it: with a hybrid model the row takes a state slot and its tracking
+        slots (HybridReqToTokenPool.alloc), which fail an assertion when the pool
+        has no free slot. Every other path that allocates a request row first
+        evicts cached states the same way (mem_cache/allocation.py
+        ensure_mamba_capacity, which goes through the tree's eviction and so
+        through the PEAR GDN cache rules when they are on). The TP ranks agree on
+        the outcome: when any rank still lacks the slots, every rank raises
+        ImportPreallocRetry and the import stays queued for the next walk."""
+        from decoupled_engine.srt.mem_cache.allocation import ensure_mamba_capacity
+
+        fits = ensure_mamba_capacity(self.req_to_token_pool, [req], self.tree_cache)
+        if self.consensus.agree([1 if fits else 0])[0] == 1:
+            return
+        self.stats_state_slot_holds += 1
+        allocator = getattr(self.req_to_token_pool, "mamba_allocator", None)
+        free = allocator.available_size() if allocator is not None else None
+        raise ImportPreallocRetry(
+            f"GDN state slots: {free} free on this rank after evicting cached states "
+            f"(fits here: {fits}); some rank cannot hold the request row's state and tracking slots"
+        )
 
     def _ordinary_l2_restore_enabled(self) -> bool:
         return (
@@ -1717,8 +1767,9 @@ class ImportQueue:
 
     def _local_state_indices(self, req: Req, total_tokens: int) -> Dict[str, List[int]]:
         """Reader-local per-state-type slots FINAL's `state_indices` are READ
-        into, keyed like `ExportTable.finish_export` keys them (POOL_STATE for
-        the DSv4 request-scoped C128 rows; empty for models without state)."""
+        into, keyed like `ExportTable.finish_export` keys them (POOL_MAMBA for
+        the recurrent-state slot of a Mamba/GDN model, POOL_STATE for the DSv4
+        request-scoped C128 rows; empty for models without state)."""
         pools = dst_pages_for_range(
             req_to_token_pool=self.req_to_token_pool,
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
@@ -1730,8 +1781,11 @@ class ImportQueue:
             total_tokens=total_tokens,
             swa_skip_before=int(getattr(req, "import_swa_skip_before", 0) or 0),
         )
-        rows = pools.get(POOL_STATE)
-        return {POOL_STATE: [int(r) for r in rows]} if rows else {}
+        return {
+            key: [int(r) for r in rows]
+            for key, rows in pools.items()
+            if key in STATE_POOLS and rows
+        }
 
     def _dst_pages_fn(
         self, req: Req
@@ -1772,11 +1826,10 @@ class ImportQueue:
                     token_end=chunk.token_end,
                     page_size=self.page_size,
                     swa_skip_before=swa_skip_before,
-                    # Mirrors ExportTable._make_chunk, which attaches POOL_STATE
-                    # rows to the is_last CHUNK_READY as well as to
-                    # FINAL.state_indices.
-                    include_state=chunk.is_last,
-                    total_tokens=len(req.origin_input_ids) if chunk.is_last else None,
+                    # State rows are FINAL items, READ into the slots
+                    # _local_state_indices put on the mark at admission;
+                    # ExportTable._make_chunk publishes page pools only.
+                    include_state=False,
                 )
             return mark_reused_pages(
                 pages, chunk.token_start, chunk.token_end, skip_before
@@ -1793,9 +1846,17 @@ class ImportQueue:
 
         Two consensus rounds when TP > 1 (none when nothing is queued):
         1. per-import state (READY / pending / failed-or-timed-out) is
-           MIN-reduced so every rank takes the same transition this tick;
+           MIN-reduced so every rank takes the same transition this tick,
+           together with whether each import's READs stopped on every rank;
         2. after the local first-token commits, their outcomes are reduced
            again so a rank-local commit error fails the import everywhere.
+
+        An import that one rank failed (or that timed out, or that the client
+        aborted) ends on every rank: each rank asks its reader to stop the
+        import's READs without waiting, and the import keeps its pages until
+        the vote says every rank's READs stopped; then every rank returns it as
+        failed in the same tick. A READ that never stops (a quarantine without
+        recovery) holds its import's pages, never the scheduler.
 
         max_ready is the TP-consistent execution budget supplied by the
         scheduler. Excess READY imports retain their pages, aux slot and cancel
@@ -1813,17 +1874,30 @@ class ImportQueue:
             return ready, failed
 
         local: List[int] = []
+        # Per active import: READY when none of its READs is in flight on this
+        # rank (the reader reports READY, FAILED or ABORTED only then), so its
+        # pages may be freed; PENDING otherwise.
+        stopped: List[int] = []
         reasons: Dict[int, str] = {}
         with phase("sym.import.poll"):
             for transfer_id in active_ids:
                 entry = self.active[transfer_id]
                 state = self.reader_plane.poll(transfer_id)
-                if state == TransferState.READY and not self._host_load_pending(entry):
+                stopped.append(
+                    _consensus.READY if state in _READS_STOPPED else _consensus.PENDING
+                )
+                if entry.ending_reason is not None:
+                    local.append(_consensus.FAILED)
+                elif state == TransferState.READY and not self._host_load_pending(entry):
                     local.append(_consensus.READY)
                 elif state in (TransferState.FAILED, TransferState.ABORTED):
                     reasons[transfer_id] = (
                         self.reader_plane.failure_reason(transfer_id) or state.name
                     )
+                    local.append(_consensus.FAILED)
+                elif (stopping := self._stopping_reason(transfer_id)) is not None:
+                    # Failed or aborted while a READ is in flight (a quarantine).
+                    reasons[transfer_id] = stopping
                     local.append(_consensus.FAILED)
                 elif self._timed_out(entry, now):
                     reasons[transfer_id] = IMPORT_TIMEOUT
@@ -1839,10 +1913,12 @@ class ImportQueue:
         # The vote waits for the slowest TP rank (gloo all-reduce). Vote 1 runs
         # in every tick with an active or pending import.
         with phase("sym_pop_ready_vote1"):
-            agreed = self.consensus.agree(local)
+            agreed = self.consensus.agree(local + stopped)
+        all_stopped = agreed[len(local) :]
 
         committed: List[Tuple[int, Req, Optional[str], Optional[FinalMeta]]] = []
-        for transfer_id, state in zip(active_ids, agreed[: len(active_ids)]):
+        for i, transfer_id in enumerate(active_ids):
+            state = agreed[i]
             entry = self.active[transfer_id]
             req = entry.req
             if state == _consensus.READY:
@@ -1852,17 +1928,16 @@ class ImportQueue:
                 error = self._commit(entry)
                 committed.append((transfer_id, req, error, entry.final_meta))
             elif state == _consensus.FAILED:
-                self.active.pop(transfer_id)
-                reason = reasons.get(transfer_id)
-                if reason is None:
-                    # A peer rank failed / timed out; this rank's transfer may
-                    # still be in flight: abort it so the owner's Lease ends.
-                    reason = IMPORT_PEER_FAILED
-                    self._abort_import(transfer_id, reason)
-                elif reason == IMPORT_TIMEOUT:
-                    self._abort_import(transfer_id, IMPORT_TIMEOUT)
-                self._forget(transfer_id)
-                failed.append((req, reason))
+                if entry.ending_reason is None:
+                    # Every rank, this tick: ask the reader to stop this import's
+                    # READs (the abort also ends the owner's Lease) and do not wait.
+                    entry.ending_reason = reasons.get(transfer_id) or IMPORT_PEER_FAILED
+                    self._request_abort(transfer_id, entry.ending_reason)
+                if all_stopped[i] == _consensus.READY:
+                    # No rank has a READ of it in flight: release it everywhere.
+                    self.active.pop(transfer_id)
+                    self._forget(transfer_id)
+                    failed.append((req, entry.ending_reason))
 
         if committed:
             # Vote 2: only in ticks that commit an import.
@@ -1903,9 +1978,23 @@ class ImportQueue:
         return ready, failed
 
     def _abort_import(self, transfer_id: int, reason: str) -> None:
-        # ReaderPlane.abort_import blocks until the import's READs drained.
+        # ReaderPlane.abort_import blocks until the import's READs drained; only
+        # for imports whose READs already stopped (READY on every rank).
         with phase("sym.import.abort_wait"):
             self.reader_plane.abort_import(transfer_id, reason)
+
+    def _request_abort(self, transfer_id: int, reason: str) -> None:
+        # ReaderPlane.request_abort does not wait: poll() reports the import
+        # ABORTED (stopped) once its READs drained.
+        request = getattr(self.reader_plane, "request_abort", None)
+        if callable(request):
+            request(transfer_id, reason)
+        else:
+            self._abort_import(transfer_id, reason)
+
+    def _stopping_reason(self, transfer_id: int) -> Optional[str]:
+        stopping = getattr(self.reader_plane, "stopping_reason", None)
+        return stopping(transfer_id) if callable(stopping) else None
 
     def _host_load_pending(self, entry: ImportEntry) -> bool:
         # A prefix loaded back from the host tier is decodable only once acked.
@@ -1949,6 +2038,10 @@ class ImportQueue:
             )
         mark = req.import_mark
         local_aux = mark.local_aux_index if mark is not None else None
+        if mark is not None and mark.local_gdn_checkpoint_slot is not None and final.gdn_checkpoint is not None:
+            length = final.gdn_checkpoint[0]
+            if not 0 < length <= final.total_tokens or length % self.page_size:
+                return "GDN checkpoint is outside a whole imported page"
         if self.metadata_buffers is None or local_aux is None:
             return "no local aux slot to commit the first token from"
         error = commit_first_token_from_aux(
@@ -1980,6 +2073,23 @@ class ImportQueue:
             observation["local_restore_committed_tokens"] = req._symmetric_l2_restore_tokens
         mark = req.import_mark
         requested = mark.cache_policy if mark is not None else "retain"
+        if mark is not None and final is not None and envs.SGLANG_PEAR_GDN_CACHE.get():
+            rows = list(mark.local_state_indices[POOL_MAMBA]) if final.state_indices.get(POOL_MAMBA) else []
+            if final.gdn_checkpoint is not None and mark.local_gdn_checkpoint_slot is not None:
+                rows.append(mark.local_gdn_checkpoint_slot)
+                length = final.gdn_checkpoint[0]
+                state = req.kv
+                if length >= state.cache_protected_len:
+                    state.mamba_last_track_idx = state.mamba_next_track_idx
+                    state.mamba_last_track_seqlen = length
+                    if not self.req_to_token_pool.enable_mamba_extra_buffer_lazy:
+                        state.mamba_next_track_idx = self.req_to_token_pool.get_mamba_ping_pong_other_idx(
+                            state.mamba_last_track_idx
+                        )
+                    if observation is not None:
+                        observation["imported_gdn_checkpoint_tokens"] = length
+            if rows:
+                self.req_to_token_pool.mamba_pool.imported_materialized_state(rows)
         policy = self._effective_cache_policy(mark)
         if self.swa_window and policy != requested:
             # gpu_only -> retain; counted once per import, on every rank.
@@ -2084,8 +2194,10 @@ class ImportQueue:
             req.swa_backfill_source = None
 
     def abort_matching(self, rid_prefix: Optional[str], abort_all: bool) -> List[Req]:
-        """Remove and release imports matching an AbortReq; returns them so the
-        scheduler can emit the abort outputs."""
+        """Remove and release the waiting imports matching an AbortReq; returns them
+        so the scheduler can emit the abort outputs. A matching import whose READs
+        started ends like a failed one, without waiting for its READs: pop_ready
+        returns it with IMPORT_CLIENT_ABORT once every rank's READs stopped."""
 
         def match(req: Req) -> bool:
             return abort_all or (
@@ -2097,7 +2209,7 @@ class ImportQueue:
         for entry in self.pending:
             if match(entry.req):
                 self.reader_plane.abort_pending(
-                    entry.req.import_mark, "aborted by client"
+                    entry.req.import_mark, IMPORT_CLIENT_ABORT
                 )
                 aborted.append(entry.req)
                 if entry.late_d_state is not None and self.late_port is not None:
@@ -2105,12 +2217,11 @@ class ImportQueue:
             else:
                 keep.append(entry)
         self.pending = keep
-        for transfer_id, entry in list(self.active.items()):
-            if match(entry.req):
-                self.active.pop(transfer_id)
-                self._abort_import(transfer_id, "aborted by client")
-                self._forget(transfer_id)
-                aborted.append(entry.req)
+        for transfer_id, entry in self.active.items():
+            if match(entry.req) and entry.ending_reason != IMPORT_CLIENT_ABORT:
+                # Every rank handles the AbortReq in the same tick.
+                entry.ending_reason = IMPORT_CLIENT_ABORT
+                self._request_abort(transfer_id, IMPORT_CLIENT_ABORT)
         for req in aborted:
             self.release_failed(req)
         return aborted

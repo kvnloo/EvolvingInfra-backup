@@ -17,6 +17,7 @@ from decoupled_engine.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from decoupled_engine.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from decoupled_engine.srt.configs.laguna import normalize_gating
 from decoupled_engine.srt.distributed.communication_op import tensor_model_parallel_all_gather
+from decoupled_engine.srt.environ import envs
 from decoupled_engine.srt.layers.activation import SiluAndMul
 from decoupled_engine.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from decoupled_engine.srt.layers.linear import (
@@ -144,14 +145,33 @@ def candidate_topk(
     if tp:
         return ids.long(), vals, lse
     global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
-    gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
-    gathered_ids = tensor_model_parallel_all_gather(global_ids, dim=-1)
-    top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
+    ids, top_vals = merge_rank_topk(global_ids, vals, k)
     if lse is not None:
         lse = torch.logsumexp(
             tensor_model_parallel_all_gather(lse.unsqueeze(-1), dim=-1), dim=-1
         )
-    return torch.gather(gathered_ids, -1, sel).long(), top_vals, lse
+    return ids, top_vals, lse
+
+
+def draft_vocab_candidate_topk(
+    hidden: torch.Tensor, draft_head, k: int
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Top-k candidates over the draft-only head (dflash_draft_vocab.DraftVocabHead): each rank's
+    top-k over its rows, merged over the TP group like candidate_topk."""
+    ids, vals = draft_head.topk(hidden, k, _radix_topk)
+    if get_parallel().tp_size == 1:
+        return ids, vals
+    return merge_rank_topk(ids, vals, k)
+
+
+def merge_rank_topk(
+    ids: torch.Tensor, vals: torch.Tensor, k: int
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """The top-k over every TP rank's top-k: all-gather k ids and logits per rank."""
+    gathered_vals = tensor_model_parallel_all_gather(vals.float(), dim=-1)
+    gathered_ids = tensor_model_parallel_all_gather(ids, dim=-1)
+    top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
+    return torch.gather(gathered_ids, -1, sel).long(), top_vals
 
 
 def _get_dflash_attention_type(config, *, default: AttentionType) -> AttentionType:
@@ -997,6 +1017,28 @@ class DFlashDraftModel(nn.Module):
                     "DFLASH Domino checkpoint is missing required projector weights: "
                     f"{sorted(missing)}."
                 )
+        self.use_block_fp8_drafter()
+
+    def use_block_fp8_drafter(self) -> None:
+        """Block-FP8 copies of the drafter projections the PEAR switches name (draft only)."""
+        mlp = envs.SGLANG_PEAR_DRAFT_FP8.get()
+        attn = envs.SGLANG_PEAR_DRAFT_FP8_ATTN.get()
+        if not (mlp or attn):
+            return
+        from decoupled_engine.srt.models.dflash_draft_fp8 import (
+            apply_block_fp8_to_drafter,
+        )
+
+        names = apply_block_fp8_to_drafter(
+            self.layers,
+            mlp=mlp,
+            attn=attn,
+            max_rows=envs.SGLANG_PEAR_DRAFT_FP8_MAX_ROWS.get(),
+        )
+        if get_parallel().tp_rank in (0, None):
+            logger.info(
+                "DFlash drafter block-FP8 projections: %d (%s)", len(names), ", ".join(names[:4])
+            )
 
 
 class DFlashLagunaAttention(DFlashAttention):
@@ -1281,6 +1323,72 @@ class DFlash2DraftModel(DFlashDraftModel):
         # before capture.
         self.lm_head: Optional[nn.Module] = None
 
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        if name == "lm_head" and value is not None:
+            self._attach_draft_vocab_head(value)
+
+    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+        super().load_weights(weights)
+        self._reserve_draft_vocab_rows()
+
+    def _reserve_draft_vocab_rows(self) -> None:
+        """Reserve this rank's rows of the draft vocabulary head with the weights, so the
+        memory pools are sized without them; the target head fills them when it is attached."""
+        from decoupled_engine.srt.models.dflash_draft_vocab import rows_per_rank
+
+        rows = rows_per_rank(
+            envs.SGLANG_PEAR_DRAFT_VOCAB_SIZE.get(),
+            int(self.config.vocab_size),
+            int(get_parallel().tp_size),
+        )
+        if rows:
+            weight = self.fc.weight
+            self.__dict__["_draft_vocab_rows"] = torch.empty(
+                rows, int(self.config.hidden_size), dtype=weight.dtype, device=weight.device
+            )
+
+    def _attach_draft_vocab_head(self, lm_head: nn.Module) -> None:
+        """Build the draft-only candidate head the PEAR switches ask for, once per target head.
+
+        Every TP rank runs this when the worker attaches the target head (before graph capture);
+        a head over a vocabulary subset broadcasts rows between the ranks.
+        """
+        vocab_rows = envs.SGLANG_PEAR_DRAFT_VOCAB_SIZE.get()
+        fp8 = envs.SGLANG_PEAR_DRAFT_FP8_HEAD.get()
+        if not (vocab_rows or fp8):
+            return
+        if self.__dict__.get("_draft_vocab_head_of") is lm_head:
+            return
+        if not is_dense_head_weight(getattr(lm_head, "weight", None)):
+            raise RuntimeError(
+                "SGLANG_PEAR_DRAFT_VOCAB_SIZE / SGLANG_PEAR_DRAFT_FP8_HEAD need a dense "
+                "BF16 target lm_head."
+            )
+        from decoupled_engine.srt.models.dflash_draft_vocab import (
+            DEFAULT_RANKING,
+            build_draft_vocab_head,
+        )
+
+        parallel = get_parallel()
+        tp_group = parallel.tp_group
+        head = build_draft_vocab_head(
+            lm_head,
+            vocab_rows=vocab_rows,
+            fp8=fp8,
+            ranking_path=envs.SGLANG_PEAR_DRAFT_VOCAB_RANKING.get() or DEFAULT_RANKING,
+            tp_rank=int(parallel.tp_rank or 0),
+            tp_size=int(parallel.tp_size),
+            broadcast=(lambda t, src: tp_group.broadcast(t, src=src)),
+            out=self.__dict__.get("_draft_vocab_rows"),
+        )
+        if head is not None and head.weight is None:
+            # An FP8 head holds its own copy; the reserved BF16 rows go back to the allocator.
+            self.__dict__.pop("_draft_vocab_rows", None)
+        # Plain attributes: the derived head is no submodule and holds no parameters.
+        self.__dict__["_draft_vocab_head"] = head
+        self.__dict__["_draft_vocab_head_of"] = lm_head
+
     def _transform_unary_logits(self, logits: torch.Tensor) -> torch.Tensor:
         logits = logits.float()
         if self.draft_config.output_multiplier != 1.0:
@@ -1296,6 +1404,12 @@ class DFlash2DraftModel(DFlashDraftModel):
         """Top-k base candidates via the target lm_head: hidden [N, H] -> global
         candidate_ids / unary_logits [N, K]."""
         assert self.lm_head is not None, "draft_model.lm_head unset before capture"
+        draft_head = self.__dict__.get("_draft_vocab_head")
+        if draft_head is not None:
+            ids, vals = draft_vocab_candidate_topk(
+                hidden, draft_head, self.candidate_selector.top_k
+            )
+            return ids, self._transform_unary_logits(vals)
         ids, vals, _ = candidate_topk(
             hidden, self.lm_head, self.candidate_selector.top_k
         )

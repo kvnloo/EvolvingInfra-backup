@@ -261,6 +261,7 @@ class _KvRegistration:
     input_key: object
     key: object
     anchor: object = None
+    pear_input_endpoint: object = None
     # Tokens from the root to the anchor's end (0 without an anchor). Set
     # with the anchor in _replace_anchor; splits keep it, deletes move it.
     anchor_tokens: int = 0
@@ -526,6 +527,7 @@ class KvSessionRetention:
         An active registration moves its host_session_active level the same way.
         """
         self._remove_waiter(entry)
+        previous_anchor = entry.anchor
         old_path, new_path = self._path(entry.anchor), self._path(new_anchor)
         old_set, new_set = set(old_path), set(new_path)
         for node in old_set - new_set:
@@ -551,7 +553,36 @@ class KvSessionRetention:
                 new_anchor.host_session_anchors = set()
             new_anchor.host_session_anchors.add(entry.session_id)
         entry.anchor_tokens = sum(len(node.key) for node in new_path)
+        if getattr(self.tree, "pear_gdn", False):
+            self._update_pear_endpoints(entry, previous_anchor, new_path)
         self._watch_missing(entry, entry.anchor_tokens)
+
+    def _update_pear_endpoints(self, entry, previous_anchor, path):
+        # A client can continue after the generated output or replace that
+        # output. Keep the checkpoint for its input as well as its anchor.
+        previous_input = entry.pear_input_endpoint
+        input_node = None
+        if entry.input_key is not None:
+            page = self.tree.page_size
+            input_end = len(entry.input_key) // page * page
+            end = entry.anchor_tokens
+            for node in path:
+                if end <= input_end:
+                    if end == input_end:
+                        input_node = node
+                    break
+                end -= len(node.key)
+        if previous_input is not input_node:
+            if previous_input is not None:
+                assert previous_input.host_session_input_ends > 0
+                previous_input.host_session_input_ends -= 1
+            if input_node is not None:
+                input_node.host_session_input_ends += 1
+            entry.pear_input_endpoint = input_node
+        if previous_anchor is not entry.anchor:
+            self.tree.release_unused_pear_checkpoint(previous_anchor)
+        if previous_input is not input_node and previous_input is not previous_anchor:
+            self.tree.release_unused_pear_checkpoint(previous_input)
 
     def _set_active(self, entry, active):
         """Add/remove one host_session_active level along the current anchor path.
@@ -709,6 +740,8 @@ class KvSessionRetention:
             current.protected = False
             self._set_active(current, False)
             entry.anchor = current.anchor
+            entry.pear_input_endpoint = current.pear_input_endpoint
+            current.pear_input_endpoint = None
             current.anchor = None
             self._retire(current, "released")
         self._replace_anchor(entry, node)
@@ -914,6 +947,7 @@ class KvSessionRetention:
         for entry in self.sessions.values():
             # The tree reset dropped every node and its counters.
             entry.anchor = None
+            entry.pear_input_endpoint = None
             entry.anchor_tokens = 0
             entry.active = False
             entry.protected = False
@@ -1032,9 +1066,11 @@ class KvSessionRetention:
             reply["status"] = "protected"
             return reply
         required = len(entry.key) // self.tree.page_size * self.tree.page_size
-        # Committed host copies from the root, and on a FULL+SWA tree the SWA
-        # a resume there needs (UnifiedTreeCore.retention_ready_tokens).
-        ready = self.tree.retention_ready_tokens(self._path(entry.anchor))
+        # Count the committed host prefix the model can resume, including the
+        # SWA window or PEAR GDN checkpoint at that boundary when applicable.
+        ready = self.tree.retention_ready_tokens(
+            self._path(entry.anchor), required_tokens=required
+        )
         reply.update(
             required_tokens=required,
             ready_tokens=min(ready, required),

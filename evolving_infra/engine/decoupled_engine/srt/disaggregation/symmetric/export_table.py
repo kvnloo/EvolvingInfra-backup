@@ -57,6 +57,12 @@ POOL_C4 = "c4"  # DSv4 CSA pages + c4 indexer pages, addressed by the FULL page 
 POOL_C128 = "c128"  # DSv4 HCA pages, addressed by the FULL page index
 # DSv4 request-scoped C128 state rows: FINAL only, never a chunk pool.
 POOL_STATE = state_pool_key(StateType.DSV4_REQUEST_STATE)
+# The request's recurrent-state slot of a model with Mamba/GDN layers (conv
+# window and SSM state of every such layer): FINAL only, never a chunk pool.
+POOL_MAMBA = state_pool_key(StateType.MAMBA)
+# Keys of FinalMeta.state_indices; dst_pages carries them on the last chunk,
+# where they are request items, not pages.
+STATE_POOLS = frozenset((POOL_STATE, POOL_MAMBA))
 
 RELEASED = "released"
 EXPORT_TIMEOUT = "export timeout"
@@ -535,21 +541,64 @@ def dst_pages_for_range(
                 total_tokens=(
                     total_tokens if total_tokens is not None else kwargs["token_end"]
                 ),
+                req_to_token_pool=kwargs.get("req_to_token_pool"),
             )
         )
     return out
 
 
+def mamba_state_slots(req_to_token_pool: Any, req: Req) -> List[int]:
+    """The physical recurrent-state slot of `req` (one item: every Mamba/GDN
+    layer's conv window and SSM state), or [] when the pool keeps no such
+    state or the request holds no slot.
+
+    The slot is the request's working state (`req.kv.mamba_pool_idx`): on the
+    owner it holds the state after the last prefilled token once the last
+    chunk's result is processed, and the request keeps it until the export is
+    released; on the reader it is the slot the import allocated for the
+    request. Unified pools hand out virtual ids, hence the translate."""
+    if req_to_token_pool is None or getattr(req_to_token_pool, "mamba_pool", None) is None:
+        return []
+    slot = getattr(req.kv, "mamba_pool_idx", None)
+    if slot is None:
+        return []
+    if not hasattr(slot, "reshape"):  # a plain slot id
+        return [int(slot)]
+    translate = getattr(req_to_token_pool, "translate_mamba_indices", None)
+    ids = translate(slot.reshape(1)) if translate is not None else slot
+    return [int(ids.reshape(-1)[0].item())]
+
+
+def gdn_tracking_slot(pool: Any, req: Req, index: Optional[int]) -> Optional[int]:
+    """Physical row reserved in this request's GDN tracking buffers, when present."""
+    buffers = req.kv.mamba_ping_pong_track_buffer
+    empty = req.kv.mamba_ping_pong_empty
+    if buffers is None or index is None or empty is None or empty[index]:
+        return None
+    slot = pool.translate_mamba_indices(buffers[index].reshape(1))
+    return int(slot.item())
+
+
 def state_indices_for(
-    *, token_to_kv_pool_allocator: Any, req: Req, total_tokens: int
+    *,
+    token_to_kv_pool_allocator: Any,
+    req: Req,
+    total_tokens: int,
+    req_to_token_pool: Any = None,
 ) -> Dict[str, List[int]]:
     """FinalMeta.state_indices for `req` (owner: the rows to publish; reader:
-    the local rows to READ into), keyed by state_pool_key. DSv4 attaches the
-    request-scoped C128 state rows (prefill.py _c128_state_payload); other
-    models have none."""
+    the local rows to READ into), keyed by state_pool_key. A model with
+    Mamba/GDN layers attaches the request's recurrent-state slot
+    (mamba_state_slots; prefill.py _mamba_payload sends the same slot on the
+    push path); DSv4 attaches the request-scoped C128 state rows (prefill.py
+    _c128_state_payload); other models have none."""
+    out: Dict[str, List[int]] = {}
+    slots = mamba_state_slots(req_to_token_pool, req)
+    if slots:
+        out[POOL_MAMBA] = slots
     kvcache = token_to_kv_pool_allocator.get_kvcache()
     if not _is_dsv4_pool(kvcache):
-        return {}
+        return out
     # v0.5.23 removed get_dsv4_c128_state_indices / is_dsv4_c128_online_enabled:
     # the pool gives the request-state rows itself (prefill.py
     # _request_state_payload).
@@ -862,6 +911,13 @@ class ExportTable:
         entry.chunk_seq += 1
         if self.metadata_buffers is not None:
             self.metadata_buffers.set_buf(req)
+        checkpoint = None
+        if envs.SGLANG_PEAR_GDN_CACHE.get():
+            length = req.kv.mamba_last_track_seqlen
+            if length is not None and 0 < length <= total and length % self.page_size == 0:
+                slot = gdn_tracking_slot(self.req_to_token_pool, req, req.kv.mamba_last_track_idx)
+                if slot is not None:
+                    checkpoint = length, slot
         final = FinalMeta(
             transfer_id=entry.transfer_id,
             total_tokens=total,
@@ -870,8 +926,10 @@ class ExportTable:
                 token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
                 req=req,
                 total_tokens=total,
+                req_to_token_pool=self.req_to_token_pool,
             ),
             owner_peer_kv_addr=self.owner_peer_kv_addr,
+            gdn_checkpoint=checkpoint,
             owner_cache_epoch=(
                 self.owner_cache_epoch_getter()
                 if self.owner_cache_epoch_getter is not None

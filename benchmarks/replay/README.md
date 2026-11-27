@@ -12,7 +12,7 @@ directory adds what a run through evolving-infra needs on top of the unchanged T
 | `check_inputs.py` | Input check: the workload and `tokenizer.json` match the sha256 its offline validation report attests. |
 | `capture_conformance.py` | Runs Trie's `scripts/sglang_strict_replay_conformance.py` unchanged and keeps every native reply, also on failure. |
 | `checks.py` | Quiet window, steady-state zero failures, monotonic request counters, and steady-window totals. |
-| `score.py` | Score of the scored window over every Trie process's lifecycle file: requests per second, prefix hit, TTFT and end-to-end latency. |
+| `score.py` | Score of the scored window over every Trie process's lifecycle file: requests per second, prefix hit, TTFT, end-to-end latency and time per output token; for robot replays also the episode times and each robot's decode speed. |
 
 All scripts run with the Trie venv's Python (`/opt/trie-venv/bin/python` in the image), which
 also has the router client SDK (`evolving_infra.router.client`) installed.
@@ -42,6 +42,8 @@ preset:
 | `workload_order`, `delay_scale` | `natural`, `1` | tasks in file order; tool and user waits at recorded length |
 | `trajectory_prefix_tokens` | `10` | a per-agent prefix, so agents share a cache only where the trace says so |
 | `cache_salt_mode` | `global` | the prepared path carries one cache salt |
+| `temperature`, `top_p`, `top_k` | `0`, `1`, `1` | greedy sampling; any other sampling needs `replay_output_mode=model` (the PEAR runs sample with `1.0`, `0.95`, `-1`) |
+| `image_copy_variants` | `false` | copies of a workload send the recorded images; `true` (the PEAR runs) gives copy k > 0 its own version of every image, one pixel's least significant bit flipped, so copies share no image cache. With `processes=N`, process I numbers its copies I, I+N, ... |
 | `max_retries`, `migration_limit` | `0`, `0` | a failed request counts as failed |
 | `stream`, `strict_replay_openai_fast_path`, `timeout`, `drain_timeout` | `true`, `true`, `3600`, `0` | transport |
 
@@ -82,6 +84,8 @@ A run counts only if all four checks pass:
    live conformance probe against the router's `/generate` (or each worker directly, as the Modal
    harness does):
    `python capture_conformance.py --script benchmarks/trie/scripts/sglang_strict_replay_conformance.py --event-log <run>/conformance-events.jsonl -- --endpoint http://127.0.0.1:30900/v1 --model deepseek-v4-flash --output <run>/conformance.json`.
+   A speculative algorithm without forced outputs (DFLASH, as PEAR serves) takes `--mode model`
+   with the run's verify width and sampling (`--verify-width 8 --temperature 1.0 --top-p 0.95 --top-k -1`).
 2. **Quiet window** before load: `python checks.py quiet --worker http://<w0> --worker http://<w1>`
    waits until every worker's queues are empty and its request counter has not moved for 60 s
    (a counter reset fails the check).

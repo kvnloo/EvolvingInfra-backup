@@ -22,8 +22,8 @@ The engine is SGLang's `python/sglang` at upstream release v0.5.23, commit
 [`297e54fd10`](https://github.com/sgl-project/sglang/commit/297e54fd105e974cdf401e5b4d20253a22c16f90),
 renamed to `decoupled_engine` and substantially modified. Each modified upstream file says
 so in its header ("Adapted from SGLang ..."); files without that line are new or differ
-only by the rename. [CHANGES.md](CHANGES.md) lists the 85 new files, the 146 modified
-ones and the upstream fixes backported after v0.5.23. The main changes:
+only by the rename. [CHANGES.md](CHANGES.md) lists the 85 new files and the 160 modified
+ones. The main changes:
 
 - **Symmetric P/D workers** (`srt/disaggregation/symmetric/`): any worker can run the
   prefill or the decode leg, and KV moves to the decode worker chunk by chunk during prefill.
@@ -32,7 +32,7 @@ ones and the upstream fixes backported after v0.5.23. The main changes:
 - **Pull-based and peer KV transfer** (`srt/disaggregation/`): the decode side pulls KV,
   and a prefill worker can fetch a host-resident prefix from a peer instead of recomputing it.
 - **Host KV tier** (`srt/mem_cache/`): write-through host cache with per-architecture
-  dedup and load-back, and branch-level session retention for FULL-only and FULL+SWA caches.
+  dedup and load-back, and branch-level session retention for FULL-only, FULL+SWA and PEAR GDN caches.
 - **Router integration**: prefill-state push, load reports and KV events for the router
   and its KV directory.
 - **Model support**: DeepSeek-V4 attention and memory layout, plus speculative decoding and

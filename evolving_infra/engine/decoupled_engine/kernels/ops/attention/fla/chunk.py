@@ -45,6 +45,8 @@ def chunk_gated_delta_rule_fwd(
     cu_seqlens: Optional[torch.LongTensor] = None,
     chunk_indices: torch.LongTensor | None = None,
     inplace_update: bool = True,
+    track_state: Optional[torch.Tensor] = None,
+    track_chunk_idx: Optional[torch.Tensor] = None,
 ):
     g = chunk_local_cumsum(
         g, chunk_size=CHUNK_SIZE, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
@@ -60,6 +62,11 @@ def chunk_gated_delta_rule_fwd(
         chunk_indices=chunk_indices,
     )
 
+    # The fp32 snapshot of the running state at track_chunk_idx (one row per
+    # sequence); passed only when asked, since the XPU kernel lacks the arguments.
+    track_kwargs = {}
+    if track_state is not None:
+        track_kwargs = {"track_state": track_state, "track_chunk_idx": track_chunk_idx}
     h, v_new = chunk_gated_delta_rule_fwd_h(
         k=k,
         w=w,
@@ -70,6 +77,7 @@ def chunk_gated_delta_rule_fwd(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         inplace_update=inplace_update,
+        **track_kwargs,
     )
     o = chunk_fwd_o(
         q=q,
@@ -103,6 +111,8 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         cu_seqlens: Optional[torch.LongTensor] = None,
         use_qk_l2norm_in_kernel: bool = False,
         inplace_update: bool = True,
+        track_state: Optional[torch.Tensor] = None,
+        track_chunk_idx: Optional[torch.Tensor] = None,
     ):
         q_orig = q
         k_orig = k
@@ -128,6 +138,8 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
             inplace_update=inplace_update,
+            track_state=track_state,
+            track_chunk_idx=track_chunk_idx,
         )
         return o.to(q.dtype), h
 
@@ -146,6 +158,8 @@ def chunk_gated_delta_rule(
     head_first: bool = False,
     use_qk_l2norm_in_kernel: bool = False,
     inplace_update: bool = True,
+    track_state: Optional[torch.Tensor] = None,
+    track_chunk_idx: Optional[torch.Tensor] = None,
 ):
     r"""
     Args:
@@ -176,6 +190,13 @@ def chunk_gated_delta_rule(
             Default: `False`.
         inplace_update (Optional[bool]):
             Whether to write final states back to `initial_state`. Default: `True`.
+        track_state (Optional[torch.Tensor]):
+            FP32 buffer of shape `[N, H, V, K]`; row `i` receives sequence `i`'s running
+            state at the start of chunk `track_chunk_idx[i]` (64-token chunks counted from
+            the sequence start). Default: `None`.
+        track_chunk_idx (Optional[torch.Tensor]):
+            int32 chunk index per sequence, `-1` for a sequence without a snapshot.
+            Passed together with `track_state`.
 
     Returns:
         o (torch.Tensor):
@@ -263,6 +284,8 @@ def chunk_gated_delta_rule(
         cu_seqlens,
         use_qk_l2norm_in_kernel,
         inplace_update,
+        track_state,
+        track_chunk_idx,
     )
     if head_first:
         o = rearrange(o, "b t h ... -> b h t ...")

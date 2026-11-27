@@ -1,0 +1,429 @@
+{
+ "name": "pear-2node",
+ "n_nodes": 2,
+ "protocol": "efa",
+ "peer_kv": true,
+ "bench": {
+  "runs": [
+   [
+    "efa",
+    [
+     1,
+     0,
+     0,
+     0
+    ]
+   ],
+   [
+    "efa",
+    [
+     1,
+     4,
+     0,
+     4
+    ]
+   ],
+   [
+    "tcp",
+    [
+     1,
+     0,
+     0,
+     0
+    ]
+   ],
+   [
+    "tcp",
+    [
+     1,
+     4,
+     0,
+     4
+    ]
+   ]
+  ],
+  "reader_args": [
+   "--block-kib",
+   "256",
+   "--iters",
+   "20"
+  ],
+  "reader_timeout_s": 180
+ },
+ "phases": [
+  {
+   "name": "pd",
+   "router": true,
+   "peer_kv": true,
+   "workers": [
+    {
+     "node": 0,
+     "slot": 0,
+     "kind": "symmetric",
+     "role": "prefill"
+    },
+    {
+     "node": 1,
+     "slot": 0,
+     "kind": "symmetric",
+     "role": "decode"
+    }
+   ],
+   "steps": [
+    {
+     "type": "client",
+     "name": "pd_gen",
+     "target": "router",
+     "requests": "/runs/pear-serve/stack/requests/s3-smoke.jsonl",
+     "concurrency": 8,
+     "args": [
+      "--session-field",
+      "episode",
+      "--max-new-tokens-cap",
+      "2048",
+      "--sampling",
+      "{\"temperature\": 1.0, \"top_p\": 0.95, \"top_k\": -1}",
+      "--logprobs",
+      "64"
+     ],
+     "timeout_s": 900
+    },
+    {
+     "type": "http",
+     "name": "router_loads",
+     "target": "router",
+     "path": "/symmetric_pd/backend/loads"
+    },
+    {
+     "type": "http",
+     "name": "server_info_p",
+     "target": "w00",
+     "path": "/server_info"
+    },
+    {
+     "type": "http",
+     "name": "server_info_d",
+     "target": "w10",
+     "path": "/server_info"
+    },
+    {
+     "type": "shell",
+     "name": "peers",
+     "cmd": "python3 /opt/pear-dev/examples/modal/pear_checks.py peers --phase {run}/pd"
+    },
+    {
+     "type": "shell",
+     "name": "fabric_log",
+     "cmd": "grep -a -h -i -E 'libfabric|fi_|efa|transfer engine|mooncake' {run}/pd/w00.log | grep -v 'GET /\\|POST /' | cut -c1-300 | sort | uniq -c | sort -rn | head -25"
+    }
+   ],
+   "protocol": "efa",
+   "deadline_s": 1500,
+   "ready_deadline_s": 900
+  },
+  {
+   "name": "roles",
+   "router": true,
+   "role_control": true,
+   "role_drain_timeout_s": 300,
+   "workers": [
+    {
+     "node": 0,
+     "slot": 0,
+     "kind": "symmetric",
+     "role": "prefill"
+    },
+    {
+     "node": 0,
+     "slot": 1,
+     "kind": "symmetric",
+     "role": "prefill"
+    },
+    {
+     "node": 1,
+     "slot": 0,
+     "kind": "symmetric",
+     "role": "decode"
+    },
+    {
+     "node": 1,
+     "slot": 1,
+     "kind": "symmetric",
+     "role": "decode"
+    }
+   ],
+   "steps": [
+    {
+     "type": "replay",
+     "name": "replay",
+     "workload": "/runs/pear-serve/replay/workloads-20261124/explore.jsonl",
+     "robots": 36,
+     "processes": 3,
+     "duration": 1500,
+     "background": true
+    },
+    {
+     "type": "sleep",
+     "name": "before_switch",
+     "seconds": 420
+    },
+    {
+     "type": "client",
+     "name": "roles_gen",
+     "target": "router",
+     "requests": "/runs/pear-serve/stack/requests/s3-smoke.jsonl",
+     "concurrency": 8,
+     "args": [
+      "--session-field",
+      "episode",
+      "--session-copies",
+      "4",
+      "--max-new-tokens-cap",
+      "2048",
+      "--sampling",
+      "{\"temperature\": 1.0, \"top_p\": 0.95, \"top_k\": -1}",
+      "--logprobs",
+      "64"
+     ],
+     "background": true
+    },
+    {
+     "type": "sleep",
+     "name": "before_p_to_d",
+     "seconds": 60
+    },
+    {
+     "type": "roles",
+     "name": "w00_p_to_d",
+     "set": {
+      "w00": "decode"
+     }
+    },
+    {
+     "type": "sleep",
+     "name": "hold_1p3d",
+     "seconds": 240
+    },
+    {
+     "type": "roles",
+     "name": "w10_d_to_p",
+     "set": {
+      "w10": "prefill"
+     }
+    },
+    {
+     "type": "sleep",
+     "name": "hold_swapped",
+     "seconds": 240
+    },
+    {
+     "type": "roles",
+     "name": "back",
+     "set": {
+      "w00": "prefill",
+      "w10": "decode"
+     }
+    },
+    {
+     "type": "wait",
+     "name": "wait_all",
+     "timeout_s": 2400
+    },
+    {
+     "type": "http",
+     "name": "router_loads",
+     "target": "router",
+     "path": "/symmetric_pd/backend/loads"
+    },
+    {
+     "type": "shell",
+     "name": "segments",
+     "cmd": "python3 /opt/pear-dev/benchmarks/replay/score.py {run}/roles/replay --skip-s 0 --window-s 480 > {run}/roles/score-before.json; python3 -c \"import json; d=json.load(open('{run}/roles/score-before.json')); print('before', {k: d.get(k) for k in ('completed_model_requests', 'failed_requests', 'cancelled_requests', 'warmup_requests', 'cache_hit', 'ttft_p50', 'ttft_p90', 'ttft_p99', 'tpot_p50', 'tpot_p99', 'e2e_mean', 'e2e_p95', 'requests_per_s')})\"; python3 /opt/pear-dev/benchmarks/replay/score.py {run}/roles/replay --skip-s 480 --window-s 240 > {run}/roles/score-1p3d.json; python3 -c \"import json; d=json.load(open('{run}/roles/score-1p3d.json')); print('1p3d', {k: d.get(k) for k in ('completed_model_requests', 'failed_requests', 'cancelled_requests', 'warmup_requests', 'cache_hit', 'ttft_p50', 'ttft_p90', 'ttft_p99', 'tpot_p50', 'tpot_p99', 'e2e_mean', 'e2e_p95', 'requests_per_s')})\"; python3 /opt/pear-dev/benchmarks/replay/score.py {run}/roles/replay --skip-s 720 --window-s 240 > {run}/roles/score-swapped.json; python3 -c \"import json; d=json.load(open('{run}/roles/score-swapped.json')); print('swapped', {k: d.get(k) for k in ('completed_model_requests', 'failed_requests', 'cancelled_requests', 'warmup_requests', 'cache_hit', 'ttft_p50', 'ttft_p90', 'ttft_p99', 'tpot_p50', 'tpot_p99', 'e2e_mean', 'e2e_p95', 'requests_per_s')})\"; python3 /opt/pear-dev/benchmarks/replay/score.py {run}/roles/replay --skip-s 960 --window-s 540 > {run}/roles/score-after.json; python3 -c \"import json; d=json.load(open('{run}/roles/score-after.json')); print('after', {k: d.get(k) for k in ('completed_model_requests', 'failed_requests', 'cancelled_requests', 'warmup_requests', 'cache_hit', 'ttft_p50', 'ttft_p90', 'ttft_p99', 'tpot_p50', 'tpot_p99', 'e2e_mean', 'e2e_p95', 'requests_per_s')})\""
+    },
+    {
+     "type": "shell",
+     "name": "peers",
+     "cmd": "python3 /opt/pear-dev/examples/modal/pear_checks.py peers --phase {run}/roles"
+    },
+    {
+     "type": "shell",
+     "name": "role_log",
+     "cmd": "grep -a -h -i -E 'role|drain' {run}/roles/router.log | grep -v 'GET /' | tail -40 | cut -c1-300"
+    }
+   ],
+   "frontend": true,
+   "protocol": "efa",
+   "deadline_s": 2700,
+   "ready_deadline_s": 900
+  },
+  {
+   "name": "plain",
+   "workers": [
+    {
+     "node": 0,
+     "slot": 0,
+     "kind": "ar"
+    },
+    {
+     "node": 0,
+     "slot": 1,
+     "kind": "scorer"
+    }
+   ],
+   "steps": [
+    {
+     "type": "client",
+     "name": "ar_gen",
+     "target": "w00",
+     "requests": "/runs/pear-serve/stack/requests/s3-smoke.jsonl",
+     "concurrency": 8,
+     "args": [
+      "--session-field",
+      "episode",
+      "--max-new-tokens-cap",
+      "2048",
+      "--sampling",
+      "{\"temperature\": 1.0, \"top_p\": 0.95, \"top_k\": -1}",
+      "--logprobs",
+      "64"
+     ],
+     "timeout_s": 1200
+    },
+    {
+     "type": "client",
+     "name": "ar_scored",
+     "target": "w01",
+     "requests": "/runs/pear-serve/stack/requests/s3-smoke.jsonl",
+     "concurrency": 8,
+     "args": [
+      "--session-field",
+      "episode",
+      "--score-from",
+      "{run}/plain/ar_gen",
+      "--score-top",
+      "64"
+     ],
+     "timeout_s": 1200
+    },
+    {
+     "type": "client",
+     "name": "pd_scored",
+     "target": "w01",
+     "requests": "/runs/pear-serve/stack/requests/s3-smoke.jsonl",
+     "concurrency": 8,
+     "args": [
+      "--session-field",
+      "episode",
+      "--score-from",
+      "{run}/pd/pd_gen",
+      "--score-top",
+      "64"
+     ],
+     "timeout_s": 1200
+    },
+    {
+     "type": "shell",
+     "name": "probability_pd",
+     "cmd": "python3 /runs/pear-serve/stack/tools/token_forcing.py probability --base {run}/plain/ar_scored --cand {run}/plain/pd_scored --json {run}/plain/probability-pd.json; echo rc=$?; python3 -c \"import json; d=json.load(open('{run}/plain/probability-pd.json'))['batches']; [print(b, v['stock_positions'], v['cand_positions'], [(round(l['stock'],4), round(l['candidate'],4), l['pass']) for l in v['levels']], 'events', v['cand_events'], round(v['event_p_value'],4), v['level_verdict'], v['event_verdict']) for b, v in d.items()]\""
+    },
+    {
+     "type": "client",
+     "name": "roles_scored",
+     "target": "w01",
+     "requests": "/runs/pear-serve/stack/requests/s3-smoke.jsonl",
+     "concurrency": 8,
+     "args": [
+      "--session-field",
+      "episode",
+      "--session-copies",
+      "4",
+      "--score-from",
+      "{run}/roles/roles_gen",
+      "--score-top",
+      "64"
+     ],
+     "timeout_s": 1200
+    },
+    {
+     "type": "shell",
+     "name": "probability_roles",
+     "cmd": "python3 /runs/pear-serve/stack/tools/token_forcing.py probability --base {run}/plain/ar_scored --cand {run}/plain/roles_scored --json {run}/plain/probability-roles.json; echo rc=$?; python3 -c \"import json; d=json.load(open('{run}/plain/probability-roles.json'))['batches']; [print(b, v['stock_positions'], v['cand_positions'], [(round(l['stock'],4), round(l['candidate'],4), l['pass']) for l in v['levels']], 'events', v['cand_events'], round(v['event_p_value'],4), v['level_verdict'], v['event_verdict']) for b, v in d.items()]\""
+    },
+    {
+     "type": "shell",
+     "name": "accept",
+     "cmd": "python3 /opt/pear-dev/examples/modal/pear_checks.py accept {run}/pd/pd_gen {run}/roles/roles_gen"
+    }
+   ],
+   "deadline_s": 2400,
+   "ready_deadline_s": 900,
+   "protocol": "tcp"
+  },
+  {
+   "name": "calib",
+   "router": true,
+   "controller": {
+    "learning_secs": 900,
+    "decision_period_secs": 300,
+    "post_switch_exclusion_secs": 120,
+    "cold_start_max_wait_secs": 1,
+    "prefill_shape_prior": "pear-qwen38-27b-h100-tp4"
+   },
+   "workers": [
+    {
+     "node": 0,
+     "slot": 0,
+     "kind": "symmetric",
+     "role": "prefill"
+    },
+    {
+     "node": 0,
+     "slot": 1,
+     "kind": "symmetric",
+     "role": "prefill"
+    },
+    {
+     "node": 1,
+     "slot": 0,
+     "kind": "symmetric",
+     "role": "decode"
+    },
+    {
+     "node": 1,
+     "slot": 1,
+     "kind": "symmetric",
+     "role": "decode"
+    }
+   ],
+   "steps": [
+    {
+     "type": "replay",
+     "name": "replay",
+     "workload": "/runs/pear-serve/replay/workloads-20261124/explore.jsonl",
+     "robots": 36,
+     "processes": 3,
+     "duration": 2400
+    },
+    {
+     "type": "shell",
+     "name": "report",
+     "cmd": "ls -la {run}/calib/planner {run}/calib/planner/calibration; grep -o '\"event\": \"[a-z_]*\"' {run}/calib/planner/role-decisions.jsonl | sort | uniq -c; cd /opt/pear-dev && PYTHONPATH=/opt/pear-dev /opt/indexer-venv/bin/python -m evolving_infra.planner prior {run}/calib/planner/calibration/report.json"
+    },
+    {
+     "type": "shell",
+     "name": "peers",
+     "cmd": "python3 /opt/pear-dev/examples/modal/pear_checks.py peers --phase {run}/calib"
+    },
+    {
+     "type": "shell",
+     "name": "score",
+     "cmd": "python3 /opt/pear-dev/benchmarks/replay/score.py {run}/calib/replay --skip-s 300 --window-s 2100"
+    }
+   ],
+   "frontend": true,
+   "protocol": "efa",
+   "deadline_s": 3600,
+   "ready_deadline_s": 900
+  }
+ ]
+}

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, NamedTuple, Optional
 
@@ -275,6 +276,47 @@ def _split_hicache_size(
         hicache_size * size_bytes / total_device_pool_size
         for size_bytes in device_pool_sizes
     )
+
+
+def _pear_gdn_host_split(
+    hicache_size: float, mamba_buffer_info: Any
+) -> Optional[tuple[float, float]]:
+    """PEAR GDN cache rule 4 on the host tier: (KV GB, state GB) of one TP rank.
+
+    The state pool holds cached texts x (average length / 8,192 + 1) states
+    (SGLANG_PEAR_GDN_HOST_CACHED_TEXTS, SGLANG_PEAR_GDN_HOST_AVG_TEXT_LEN);
+    KV takes the rest of --hicache-size. None keeps the byte-proportional split.
+    """
+    from decoupled_engine.srt.mem_cache.unified_cache import pear_gdn_policy
+
+    if not pear_gdn_policy.enabled():
+        return None
+    params = pear_gdn_policy.host_pool_params()
+    if params is None:
+        return None
+    texts, avg_len = params
+    slots = pear_gdn_policy.state_slots_for_texts(texts, avg_len)
+    # Bytes of one state slot as MambaPoolHost counts them (every layer's conv
+    # and temporal rows plus per-slot side states).
+    slot_bytes = 0
+    for tensor in (*mamba_buffer_info.conv, mamba_buffer_info.temporal):
+        slot_bytes += tensor.shape[0] * math.prod(tensor.shape[2:]) * tensor.element_size()
+    for state in getattr(mamba_buffer_info, "extra_checkpoint_buffers", ()):
+        slot_bytes += state[0].numel() * state.element_size()
+    # Half a slot of slack keeps the host pool's floor at `slots`.
+    state_gb = (slots + 0.5) * slot_bytes / 1e9
+    if state_gb >= hicache_size:
+        raise ValueError(
+            f"PEAR GDN host state pool ({slots} slots, {state_gb:.1f} GB) does not "
+            f"fit --hicache-size {hicache_size} GB"
+        )
+    logger.info(
+        "PEAR GDN cache host pool: %d state slots (%.2f GB), KV %.2f GB",
+        slots,
+        state_gb,
+        hicache_size - state_gb,
+    )
+    return hicache_size - state_gb, state_gb
 
 
 def build_pool_entry(
@@ -2022,6 +2064,11 @@ def build_hybrid_mamba_stack(
         kv_host_size, mamba_host_size = _split_hicache_size(
             get_memory().hicache_size, (kv_pool, mamba_pool)
         )
+        pear_split = _pear_gdn_host_split(
+            get_memory().hicache_size, mamba_info.buffer_info
+        )
+        if pear_split is not None:
+            kv_host_size, mamba_host_size = pear_split
     if qsa_pool is not None and kv_host_size is not None:
         kv_bytes = sum(kv_pool.get_kv_size_bytes())
         index_bytes = sum(
@@ -2037,6 +2084,10 @@ def build_hybrid_mamba_stack(
         host_size=kv_host_size,
         mtp_draft_device_pools=root.packed_draft_device_pools,
     )
+    if get_memory().enable_peer_kv_servicer and kv_host_pool.slot_allocator is None:
+        kv_host_pool.enable_peer_serving(
+            reserve_pages=_peer_kv_reserve_pages(kv_host_pool.page_num, "kv")
+        )
     # MambaPoolHost only supports page_first_direct; the global layout may be
     # page_first_kv_split (e.g. MLA + KDA hybrid on NPU). The Mamba/KDA state
     # pool has no separate K/V buffers, so kv_split does not apply; override

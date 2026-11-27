@@ -115,3 +115,91 @@ class ActualOutputContext:
         self.previous_output = array("q", generated_tokens).tobytes()
         self.previous_recorded_output = array("q", recorded_output or []).tobytes()
         self.previous_rid = rid
+
+
+class ChatTurnContext:
+    """Actual-output context for chat recordings whose every prompt extends the previous one.
+
+    A recorded prompt is the previous recorded prompt, the previous assistant turn (its tokens
+    up to and including the first end token) and the new messages. The replay prompt is the
+    previous replay prompt, every token the model generated in the previous turn, an end token
+    when that generation did not end with one, and the same new messages. A generated token
+    listed in ``substitutes`` (a media placeholder) is written as its substitute, so the prompt
+    keeps one placeholder per uploaded image.
+    """
+
+    def __init__(self, end_token_id, substitutes=None, watched=None):
+        if type(end_token_id) is not int or end_token_id < 0:
+            raise ValueError("chat_turns context needs a nonnegative end token ID")
+        self.end = end_token_id
+        self.substitutes = {int(k): int(v) for k, v in (substitutes or {}).items()}
+        self.watched = {int(k): str(v) for k, v in (watched or {}).items()}
+        self.previous_source = None
+        self.previous_prompt = None
+        self.previous_output = None
+        self.previous_rid = None
+        self.spliced_turns = 0
+        self.spliced_tokens = 0
+        self._prepared = None
+
+    def prepare(self, source_tokens):
+        source = list(source_tokens)
+        attrs = {"replay_context_mode": "actual_output", "actual_output_format": "chat_turns"}
+        if self.previous_output is None:
+            prompt, parent = source, None
+        else:
+            start = len(self.previous_source)
+            if source[:start] != self.previous_source:
+                raise ValueError("chat_turns context: the recorded prompt does not extend the previous one")
+            try:
+                end = source.index(self.end, start)
+            except ValueError:
+                raise ValueError(
+                    "chat_turns context: no end token closes the recorded assistant turn") from None
+            output = [self.substitutes.get(token, token) for token in self.previous_output]
+            closed = bool(output) and output[-1] == self.end
+            if not closed:
+                output.append(self.end)
+            prompt = self.previous_prompt + output + source[end + 1:]
+            self.spliced_turns += 1
+            self.spliced_tokens += len(self.previous_output)
+            parent = {"rid": self.previous_rid, "start_token": len(self.previous_prompt),
+                      "tokens": len(self.previous_output),
+                      "output_sha256": token_digest(self.previous_output)}
+            attrs.update(
+                actual_output_substituted_tokens=sum(
+                    token in self.substitutes for token in self.previous_output),
+                actual_output_end_appended=not closed)
+        attrs.update(actual_output_history_spans=self.spliced_turns,
+                     actual_output_history_tokens=self.spliced_tokens,
+                     actual_output_parent=parent,
+                     actual_output_wire_sha256=token_digest(prompt))
+        self._prepared = (source, prompt)
+        return list(prompt), attrs
+
+    def commit(self, source_tokens, generated_tokens, *, recorded_output=None, rid=None):
+        """Keep this turn for the next prompt; return what the generation contained."""
+        del recorded_output
+        source, prompt = self._prepared
+        if list(source_tokens) != source:
+            raise ValueError("chat_turns context: commit differs from the prepared turn")
+        self.previous_source, self.previous_prompt = source, prompt
+        self.previous_output = list(generated_tokens)
+        self.previous_rid = rid
+        self._prepared = None
+        counts = {}
+        for token in self.previous_output:
+            if token in self.watched:
+                counts[self.watched[token]] = counts.get(self.watched[token], 0) + 1
+        return {"output_watched_tokens": counts} if self.watched else {}
+
+
+def context_for_trace(metadata):
+    """The actual-output context a trace's metadata selects (``actual_output_context``)."""
+    spec = metadata.get("actual_output_context")
+    if spec is None:
+        return ActualOutputContext()
+    if not isinstance(spec, dict) or spec.get("format") != "chat_turns":
+        raise ValueError(f"unknown actual_output_context: {spec!r}")
+    return ChatTurnContext(spec.get("end_token_id"), spec.get("substitute_token_ids"),
+                           spec.get("watched_token_ids"))

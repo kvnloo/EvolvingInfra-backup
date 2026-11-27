@@ -183,7 +183,8 @@ inline bool try_copy_page_first_pages_batch(
 #endif
 }
 
-template <int64_t kElementSize, uint32_t kUnroll, uint32_t kBlockQuota, uint32_t kBlockSize>
+template <int64_t kElementSize, uint32_t kUnroll, uint32_t kBlockQuota, uint32_t kBlockSize,
+          uint32_t kMaxRelayoutBlocks = 0>
 struct HiCacheStagedWriteBackKernel {
  private:
   template <bool kIsMLA>
@@ -266,7 +267,8 @@ struct HiCacheStagedWriteBackKernel {
     };
     const auto device = device_.unwrap();
     const auto use_int32 = indices_dtype.unwrap().bits == 32;
-    launch_hicache_relayout_kernel<kElementSize, kIsMLA>(params, P.unwrap(), N.unwrap(), page_size, use_int32, device);
+    launch_hicache_relayout_kernel<kElementSize, kIsMLA>(
+        params, P.unwrap(), N.unwrap(), page_size, use_int32, device, kMaxRelayoutBlocks);
 
     auto stream = LaunchKernel::resolve_device(device);
     const int64_t* dst_indices_ptr = static_cast<const int64_t*>(dst_indices_cpu.data_ptr());

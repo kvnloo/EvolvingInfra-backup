@@ -152,13 +152,51 @@ class RunArgs:
     strict_replay: bool = chz.field(
         default=False,
         doc=(
-            "Replay schema-v2 agents or schema-v3 multi-agent tasks with recorded context and greedy sampling. "
+            "Replay schema-v2 agents or schema-v3 multi-agent tasks with recorded context and the sampling "
+            "of temperature/top_p/top_k (greedy by default). "
             "This preserves the real P/D and MTP execution path."
         ),
     )
     replay_output_mode: Literal["forced", "model"] = chz.field(
         default="forced",
-        doc="Force recorded output IDs, or generate real greedy output of the recorded length.",
+        doc="Force recorded output IDs, or let the model generate output of the recorded length.",
+    )
+    temperature: float = chz.field(
+        default=0.0,
+        doc="Sampling temperature of strict replay requests (0 is greedy).",
+    )
+    top_p: float = chz.field(
+        default=1.0,
+        doc="Top-p of strict replay requests.",
+    )
+    top_k: int = chz.field(
+        default=1,
+        doc="Top-k of strict replay requests; -1 samples from all tokens.",
+    )
+    image_copy_variants: bool = chz.field(
+        default=False,
+        doc=(
+            "Copy k > 0 of a workload sends its own version of every image: the least "
+            "significant bit of one pixel flipped, chosen by k and the image's SHA-256."
+        ),
+    )
+    image_copy_stride: int = chz.field(
+        default=1,
+        doc=(
+            "Copy number = replay cycle * stride + offset; it sets image versions and, with the "
+            "seed, request IDs apart. Several client processes replaying one workload use their count."
+        ),
+    )
+    image_copy_offset: int = chz.field(
+        default=0,
+        doc="This client process's offset in the copy index (its index among the processes).",
+    )
+    transport: Literal["openai", "sglang_generate"] = chz.field(
+        default="openai",
+        doc=(
+            "openai: /v1/completions; sglang_generate: SGLang's native /generate with input_ids "
+            "and image_data, for gateways whose /v1/completions takes only text."
+        ),
     )
     kv_session_context: bool = chz.field(
         default=False,
@@ -344,6 +382,13 @@ def main() -> None:
         replay_context_mode=args.replay_context_mode,
         lifecycle_writer=lifecycle_writer,
         migration_limit=args.migration_limit,
+        temperature=args.temperature,
+        top_p=args.top_p,
+        top_k=args.top_k,
+        image_copy_variants=args.image_copy_variants,
+        image_copy_stride=args.image_copy_stride,
+        image_copy_offset=args.image_copy_offset,
+        transport=args.transport,
     ).sync_run(
         args.workload_path,
         concurrency=args.concurrency,

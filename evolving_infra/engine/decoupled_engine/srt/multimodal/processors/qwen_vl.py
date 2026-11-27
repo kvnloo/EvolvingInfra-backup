@@ -1,3 +1,7 @@
+# Adapted from SGLang python/sglang/srt/multimodal/processors/qwen_vl.py (commit 297e54fd10), modified for evolving-infra.
+import asyncio
+import base64
+import hashlib
 import math
 import os
 import re
@@ -14,6 +18,15 @@ from PIL import Image
 from torchvision.transforms import InterpolationMode
 from transformers import BaseImageProcessor
 
+from decoupled_engine.image_layout import (
+    QWEN_LAYOUT_TYPE,
+    expand_image_layout,
+)
+from decoupled_engine.image_layout import image_config as freeze_image_config
+from decoupled_engine.image_layout import (
+    qwen_mrope_positions,
+    qwen_vision_matmul_flops,
+)
 from decoupled_engine.srt.environ import envs
 from decoupled_engine.srt.layers.rotary_embedding import MRotaryEmbedding
 from decoupled_engine.srt.managers.schedule_batch import (
@@ -52,7 +65,7 @@ from decoupled_engine.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
 )
 from decoupled_engine.srt.runtime_context import get_mm, get_parallel
-from decoupled_engine.srt.utils import cpu_has_amx_support, is_cpu
+from decoupled_engine.srt.utils import cpu_has_amx_support, is_cpu, load_image
 from decoupled_engine.srt.utils.video_decoder import VideoDecoderWrapper
 from decoupled_engine.utils import logger
 
@@ -131,6 +144,118 @@ def _get_processor_video_config(video_config, video_metadata):
             if key not in QWEN_VIDEO_PREPROCESS_CONFIG_KEYS
         }
     return None
+
+
+# Model types whose images can arrive with a prepared layout (decoupled_engine/image_layout.py).
+PREPARED_LAYOUT_MODEL_TYPES = ("qwen3_5", "qwen3_5_moe")
+# The vision tower work of one encoder run on an image item. The model adds it to the
+# item's ``vision_matmul_flops`` each time it runs the tower on that item.
+VISION_WORK_KEY = "vision_matmul_flops_per_encode"
+
+
+def qwen_processor_settings(image_processor) -> dict:
+    """The image processor settings that fix a Qwen3.5 image's layout and pixels."""
+
+    def setting(container, name):
+        if isinstance(container, dict):
+            return container.get(name)
+        return getattr(container, name, None)
+
+    size = getattr(image_processor, "size", None) or {}
+
+    def channels(value):
+        return [value] * 3 if isinstance(value, (int, float)) else list(value)
+
+    return {
+        "patch_size": image_processor.patch_size,
+        "merge_size": image_processor.merge_size,
+        "temporal_patch_size": image_processor.temporal_patch_size,
+        "size": {
+            "shortest_edge": setting(size, "shortest_edge"),
+            "longest_edge": setting(size, "longest_edge"),
+        },
+        "image_mean": channels(image_processor.image_mean),
+        "image_std": channels(image_processor.image_std),
+    }
+
+
+def _fetch_prepared_image(source: dict, image_index: int, sha256: str) -> bytes:
+    """One original image file of a prepared request, from its owner, checked by sha256."""
+    import requests
+
+    body = {key: value for key, value in source.items() if key != "endpoint"}
+    body["image_index"] = image_index
+    response = requests.post(source["endpoint"], json=body, timeout=60)
+    response.raise_for_status()
+    raw = response.content
+    if hashlib.sha256(raw).hexdigest() != sha256:
+        raise ValueError("Recovered image differs from its prepared identity")
+    return raw
+
+
+def _fetch_prepared_images(source: dict, layout: dict) -> list:
+    """All original image files of a prepared layout, as Base64 strings."""
+    return [
+        base64.b64encode(_fetch_prepared_image(source, i, info["sha256"])).decode()
+        for i, info in enumerate(layout["images"])
+    ]
+
+
+@lru_cache(maxsize=1)
+def _recovery_processor():
+    from decoupled_engine.srt.managers.tokenizer_manager import get_processor_wrapper
+
+    return get_processor_wrapper()
+
+
+def materialize_prepared_images(mm_items, processor=None):
+    """Recover the pixels of metadata-only Qwen3.5 images before a local prefill.
+
+    The symmetric scheduler calls this on CPU when a decode leg must prefill itself
+    (a failed KV import, a retraction); a successful import never does. Each image
+    file comes from its owner (``prepared_image_source``), must match the prepared
+    sha256, is decoded as the tokenizer decodes uploads, and is preprocessed by the
+    checkpoint's image processor (``processor``, default: one loaded like the
+    tokenizer's), whose settings and patch grid must match the prepared layout.
+    """
+    pending = [
+        item
+        for item in mm_items
+        if item.is_image()
+        and item.feature is None
+        and (item.model_specific_data or {}).get("image_config", {}).get("layout_type")
+        == QWEN_LAYOUT_TYPE
+    ]
+    if not pending:
+        return
+    processor = processor if processor is not None else _recovery_processor()
+    image_processor = getattr(processor, "image_processor", processor)
+    for item in pending:
+        data = item.model_specific_data
+        config = data["image_config"]
+        frozen = freeze_image_config(
+            {"model_type": QWEN_LAYOUT_TYPE},
+            config["image_token_id"],
+            qwen_processor_settings(image_processor),
+        )
+        if frozen != config:
+            raise ValueError("The image processor differs from the prepared layout")
+        source = data.get("prepared_image_source")
+        if source is None:
+            raise ValueError("Metadata-only Qwen3.5 images have no live image owner")
+        raw = _fetch_prepared_image(source, source["image_index"], data["sha256"])
+        image, _ = load_image(raw, QwenVLImageProcessor.gpu_image_decode)
+        # The tokenizer preprocesses uploads on the engine's GPU; do the same here.
+        kwargs = (
+            {"device": f"cuda:{torch.cuda.current_device()}"}
+            if torch.cuda.is_available()
+            else {}
+        )
+        result = image_processor(images=[image], return_tensors="pt", **kwargs)
+        grid = torch.as_tensor(result["image_grid_thw"]).tolist()
+        if grid != torch.as_tensor(data["image_grid_thw"]).tolist():
+            raise ValueError("Recovered image differs from its prepared grid")
+        item.feature = result["pixel_values"].cpu()
 
 
 _is_cpu_amx_available = cpu_has_amx_support()
@@ -404,6 +529,36 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             video_token_id=self.VIDEO_TOKEN_ID,
             audio_token_id=self.audio_token_id,
         ).build(_processor)
+
+        # Prepared image layouts (decoupled_engine/image_layout.py) need the
+        # checkpoint's own image processor settings: --mm-process-config image
+        # options would change the grid behind the layout's back.
+        self.prepared_image_config = None
+        self.prepared_image_error = (
+            f"{self.model_type} does not take prepared image layouts"
+        )
+        self._vision_config = None
+        if self.model_type in PREPARED_LAYOUT_MODEL_TYPES:
+            self._vision_config = self.hf_config.vision_config
+            image_processor = getattr(_processor, "image_processor", None)
+            if self.image_config:
+                self.prepared_image_error = (
+                    "Prepared image layouts need the checkpoint's image processor "
+                    "settings, without --mm-process-config image options"
+                )
+            elif image_processor is None:
+                self.prepared_image_error = "The processor has no image processor"
+            else:
+                try:
+                    self.prepared_image_config = freeze_image_config(
+                        self.hf_config,
+                        self.IM_TOKEN_ID,
+                        qwen_processor_settings(image_processor),
+                    )
+                except (AttributeError, KeyError, TypeError, ValueError) as exc:
+                    self.prepared_image_error = (
+                        f"The image processor settings have no prepared layout: {exc}"
+                    )
 
     @property
     def spatial_merge_size(self):
@@ -817,6 +972,11 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 and not self.precompute_hash_before_cpu_transfer
             ):
                 features = features.cpu()
+            # The temporary pool returns its memory to the GPU only if nothing it
+            # holds is alive when it is released. An output freed afterwards stays
+            # reserved on the engine's first GPU until this process fails an
+            # allocation there, so every call would leave its outputs behind.
+            del result
 
         if not isinstance(features, torch.Tensor):
             raise TypeError("Qwen-VL image processor must return pixel_values")
@@ -1173,6 +1333,171 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         )
 
     async def process_mm_data_async(
+        self,
+        image_data: List[Union[str, bytes]],
+        input_text,
+        request_obj,
+        *args,
+        **kwargs,
+    ):
+        layout = getattr(request_obj, "prepared_image_layout", None)
+        if layout is not None:
+            output = await self._process_prepared_layout(
+                image_data, input_text, request_obj, layout
+            )
+        else:
+            output = await self._process_mm_data_native(
+                image_data, input_text, request_obj, *args, **kwargs
+            )
+        self._attach_vision_work(output.mm_items)
+        return output
+
+    def _attach_vision_work(self, mm_items) -> None:
+        """Record each image's vision tower work (FLOPs) for the planner's prefill model."""
+        if self._vision_config is None:
+            return
+        for item in mm_items:
+            if not item.is_image():
+                continue
+            grid = self._as_grid_batch(item.model_specific_data.get("image_grid_thw"))
+            if grid is None or grid.shape[0] != 1:
+                continue
+            t, h, w = (int(value) for value in grid[0].tolist())
+            item.model_specific_data[VISION_WORK_KEY] = qwen_vision_matmul_flops(
+                self._vision_config, t, h, w
+            )
+
+    async def _prepared_image_artifacts(self, image_data, request_obj, layout):
+        """Preprocess uploaded images as the native path does (with its artifact cache).
+
+        Each file must have the sha256 of its layout entry: the layout identities are
+        the content hashes, so the artifact cache checks them against the bytes it
+        reads (and with --trust-mm-content-hashes, reuses cached images unread).
+        """
+        hashes = ["sha256:" + info["sha256"] for info in layout["images"]]
+        if len(image_data) != len(hashes):
+            raise ValueError("Uploaded images and their prepared layout differ in count")
+        given = getattr(request_obj, "mm_content_hashes", None) or [None] * len(hashes)
+        if any(h is not None and h != want for h, want in zip(given, hashes)):
+            raise ValueError("mm_content_hashes differ from the prepared image identities")
+        if self.mm_preprocess_cache.enabled:
+            return await self.prepare_media_artifacts(image_data, content_hashes=hashes)
+        entries = []
+        for source, want in zip(image_data, hashes):
+            snapshot = await asyncio.wrap_future(
+                self.io_executor.submit(
+                    self.snapshot_media_source, source, Modality.IMAGE
+                )
+            )
+            if snapshot.content_digest != want:
+                raise ValueError("Uploaded images differ from their prepared layout")
+            media = await asyncio.wrap_future(
+                self.io_executor.submit(
+                    self.decode_media_snapshot, snapshot, Modality.IMAGE
+                )
+            )
+            entries.append(
+                MediaArtifactInput(
+                    snapshot.content_digest,
+                    f"prepared:{snapshot.content_digest}",
+                    Modality.IMAGE,
+                    media,
+                )
+            )
+        return await self._run_preprocess_and_build_artifact_batch(entries)
+
+    async def _process_prepared_layout(
+        self, image_data, input_text, request_obj, layout
+    ) -> MultimodalProcessorOutput:
+        """Expand token ids with one placeholder per image by a prepared layout.
+
+        The layout fixes the expanded prompt and each image's grid, cache identity
+        and pad value. Uploaded images (a prefill leg, a local request) are
+        preprocessed and checked against it. A decode leg that imports its KV gets
+        no images: its items carry no pixels, and its M-RoPE positions come from
+        the layout alone. Without images or a KV import, the images are fetched
+        from their owner (``prepared_image_source``).
+        """
+        config = self.prepared_image_config
+        if config is None:
+            raise ValueError(self.prepared_image_error)
+        if not isinstance(input_text, list):
+            raise ValueError("Prepared Qwen3.5 image layout requires original input_ids")
+        if request_obj.video_data or request_obj.audio_data:
+            raise ValueError("Prepared Qwen3.5 image layouts carry images only")
+        expanded, cached, metadata = expand_image_layout(input_text, layout, config)
+        source = getattr(request_obj, "prepared_image_source", None)
+        uploaded = list(image_data or [])
+        if not uploaded and source is None:
+            raise ValueError(
+                "Metadata-only Qwen3.5 images require an original image owner"
+            )
+        if not uploaded and getattr(request_obj, "kv_import", None) is None:
+            # Only a symmetric KV import can go without pixels.
+            uploaded = await asyncio.to_thread(_fetch_prepared_images, source, layout)
+        features = [None] * len(metadata)
+        if uploaded:
+            # The files' sha256 (checked with the artifacts) and the processor's grid
+            # of each (checked here) are what the layout's ids and positions rest on.
+            artifacts = await self._prepared_image_artifacts(
+                uploaded, request_obj, layout
+            )
+            for i, (artifact, data) in enumerate(zip(artifacts, metadata, strict=True)):
+                grid = self._as_grid_batch(
+                    artifact.model_specific_data.get("image_grid_thw")
+                )
+                if grid is None or grid.tolist() != [data["image_grid_thw"]]:
+                    raise ValueError(
+                        "Qwen3.5 processor patch grid differs from the prepared layout"
+                    )
+                features[i] = artifact.feature
+        mm_items = []
+        for i, data in enumerate(metadata):
+            specific = {
+                "image_grid_thw": torch.tensor(
+                    [data["image_grid_thw"]], dtype=torch.long
+                ),
+                "image_config": config,
+                "sha256": layout["images"][i]["sha256"],
+            }
+            if source is not None:
+                specific["prepared_image_source"] = {**source, "image_index": i}
+            if i == 0:
+                specific.update(
+                    raw_input_ids=list(input_text), prepared_image_layout=layout
+                )
+                if source is None:
+                    specific["original_image_data"] = image_data
+            # The prepared hash and scalar pad value are authoritative, so every
+            # leg and the router key the radix cache with the same ids.
+            mm_items.append(
+                MultimodalDataItem(
+                    modality=Modality.IMAGE,
+                    feature=features[i],
+                    hash=int(data["hash"], 16),
+                    pad_value=data["pad_value"],
+                    offsets=data["offsets"],
+                    model_specific_data=specific,
+                )
+            )
+        axes, delta = qwen_mrope_positions(len(expanded), metadata, config)
+        if uploaded:
+            mm_items = self._prepare_mm_items_for_transport(mm_items)
+            self._mark_cuda_ipc_features_for_deferred_reconstruction(mm_items)
+        return MultimodalProcessorOutput(
+            input_ids=expanded,
+            padded_input_ids=cached,
+            mm_items=mm_items,
+            im_start_id=self.vision_start_token_id,
+            im_end_id=self.vision_end_token_id,
+            im_token_id=self.mm_tokens.image_token_id,
+            video_token_id=self.mm_tokens.video_token_id,
+            audio_token_id=self.mm_tokens.audio_token_id,
+            mrope_positions=torch.tensor(axes, dtype=torch.int64),
+            mrope_position_delta=torch.tensor([[delta]], dtype=torch.int64),
+        )
+
+    async def _process_mm_data_native(
         self,
         image_data: List[Union[str, bytes]],
         input_text,

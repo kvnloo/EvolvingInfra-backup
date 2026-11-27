@@ -40,7 +40,7 @@ sees the full token arrays. Use it through the [client SDK](#client-sdk).
 | POST | `/symmetric_pd/prepared` | Plan a request: query the KV directory, pick P and D, reserve the work, and return the plan. |
 | POST | `/symmetric_pd/events` | Lifecycle events from the frontend (claim, upload, completion, failure), authenticated with the plan's callback token. |
 | POST | `/symmetric_pd/cancel` | Cancel a prepared execution and abort its engine legs. |
-| POST | `/symmetric_pd/migration` | Tell the frontend whether an aborted D leg was moved off a draining worker. |
+| POST | `/symmetric_pd/migration` | Tell the frontend whether an aborted D leg moves to a new pair: one aborted by a drain of its worker, or one whose engine ended it because the KV import failed (`abort_message` starting with `symmetric P/D import failed: `, while the D leg has not ended). |
 | GET | `/symmetric_pd/executions` | Counts and states of the registered executions. |
 | GET | `/symmetric_pd/backend/loads` | The router's merged view of worker loads. |
 | POST | `/symmetric_pd/place` | Placement only, for an external ingress ([below](#post-symmetric_pdplace)). |

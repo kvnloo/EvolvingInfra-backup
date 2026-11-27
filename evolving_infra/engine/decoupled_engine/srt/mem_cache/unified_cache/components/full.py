@@ -261,17 +261,14 @@ class FullComponent(TreeComponent):
     ) -> Optional[NodeId]:
         ct = self.component_type
         lv = self._evict_device_last_node
-        if (
-            lv is not None
-            and lv.parent is not None
-            and lv.parent in self.tree_core.evictable_device_leaves
-        ):
+        parent = self.tree_core.eviction_walk_parent(lv) if lv is not None else None
+        if parent is not None and parent in self.tree_core.evictable_device_leaves:
             key = getattr(self, "_evict_device_key", None)
             if key is None:
                 key = self.session_ref_eviction_strategy
             heapq.heappush(
                 self._evict_device_heap,
-                (key(lv.parent), lv.parent.id, lv.parent),
+                (key(parent), parent.id, parent),
             )
         self._evict_device_last_node = None
         while tracker[ct] < self._evict_device_request_cnt and self._evict_device_heap:
@@ -323,11 +320,9 @@ class FullComponent(TreeComponent):
             self.tree_core._evict_host_leaf(
                 x, tracker, device_frees, host_frees, cache_actions=cache_actions
             )
-            if (
-                x.parent is not None
-                and x.parent in self.tree_core.evictable_host_leaves
-            ):
-                heapq.heappush(heap, (priority(x.parent), x.parent.id, x.parent))
+            parent = self.tree_core.eviction_walk_parent(x)
+            if parent is not None and parent in self.tree_core.evictable_host_leaves:
+                heapq.heappush(heap, (priority(parent), parent.id, parent))
 
     def _host_eviction_strategy(self, node):
         """Use CPU recency for host LRU without changing native GPU priorities."""

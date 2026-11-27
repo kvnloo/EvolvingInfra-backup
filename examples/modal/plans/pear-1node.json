@@ -1,0 +1,134 @@
+{
+ "name": "pear-1node",
+ "n_nodes": 1,
+ "protocol": "efa",
+ "peer_kv": true,
+ "phases": [
+  {
+   "name": "pd",
+   "router": true,
+   "workers": [
+    {
+     "node": 0,
+     "slot": 0,
+     "kind": "symmetric",
+     "role": "prefill"
+    },
+    {
+     "node": 0,
+     "slot": 1,
+     "kind": "symmetric",
+     "role": "decode"
+    }
+   ],
+   "steps": [
+    {
+     "type": "client",
+     "name": "pd_gen",
+     "target": "router",
+     "requests": "/runs/pear-serve/stack/requests/s3-smoke.jsonl",
+     "concurrency": 8,
+     "args": [
+      "--session-field",
+      "episode",
+      "--max-new-tokens-cap",
+      "2048",
+      "--sampling",
+      "{\"temperature\": 1.0, \"top_p\": 0.95, \"top_k\": -1}",
+      "--logprobs",
+      "64"
+     ]
+    },
+    {
+     "type": "sleep",
+     "name": "settle",
+     "seconds": 20
+    },
+    {
+     "type": "shell",
+     "name": "host_return_stats",
+     "cmd": "grep -a -h 'HOST_RETURN' {run}/pd/w00.log {run}/pd/w01.log | tail -6"
+    },
+    {
+     "type": "shell",
+     "name": "peers",
+     "cmd": "python3 /opt/pear-dev/examples/modal/pear_checks.py peers --phase {run}/pd"
+    }
+   ]
+  },
+  {
+   "name": "plain",
+   "workers": [
+    {
+     "node": 0,
+     "slot": 0,
+     "kind": "ar"
+    },
+    {
+     "node": 0,
+     "slot": 1,
+     "kind": "scorer"
+    }
+   ],
+   "steps": [
+    {
+     "type": "client",
+     "name": "ar_gen",
+     "target": "w00",
+     "requests": "/runs/pear-serve/stack/requests/s3-smoke.jsonl",
+     "concurrency": 8,
+     "args": [
+      "--session-field",
+      "episode",
+      "--max-new-tokens-cap",
+      "2048",
+      "--sampling",
+      "{\"temperature\": 1.0, \"top_p\": 0.95, \"top_k\": -1}",
+      "--logprobs",
+      "64"
+     ]
+    },
+    {
+     "type": "client",
+     "name": "ar_scored",
+     "target": "w01",
+     "requests": "/runs/pear-serve/stack/requests/s3-smoke.jsonl",
+     "concurrency": 8,
+     "args": [
+      "--session-field",
+      "episode",
+      "--score-from",
+      "{run}/plain/ar_gen",
+      "--score-top",
+      "64"
+     ]
+    },
+    {
+     "type": "client",
+     "name": "pd_scored",
+     "target": "w01",
+     "requests": "/runs/pear-serve/stack/requests/s3-smoke.jsonl",
+     "concurrency": 8,
+     "args": [
+      "--session-field",
+      "episode",
+      "--score-from",
+      "{run}/pd/pd_gen",
+      "--score-top",
+      "64"
+     ]
+    },
+    {
+     "type": "shell",
+     "name": "probability_pd",
+     "cmd": "python3 /runs/pear-serve/stack/tools/token_forcing.py probability --base {run}/plain/ar_scored --cand {run}/plain/pd_scored --json {run}/plain/probability.json; echo rc=$?; python3 -c \"import json; d=json.load(open('{run}/plain/probability.json'))['batches']; [print(b, v['stock_positions'], v['cand_positions'], [(round(l['stock'],4), round(l['candidate'],4), l['pass']) for l in v['levels']], 'events', v['cand_events'], round(v['event_p_value'],4), v['level_verdict'], v['event_verdict'], 'uncovered', v.get('stock_uncovered'), v.get('cand_uncovered')) for b, v in d.items()]\""
+    },
+    {
+     "type": "shell",
+     "name": "hits_pd",
+     "cmd": "python3 /opt/pear-dev/examples/modal/pear_checks.py hits --phase {run}/pd --client pd_gen --workers w00 w01 --prefill w00 > {run}/pd/hits.json; python3 -c \"import json; d=json.load(open('{run}/pd/hits.json')); print('followups', d['followups'], 'reused_previous_output_on_P', d['reused_previous_output']); [print(t['id'], t.get('shared_with_previous'), t.get('page_aligned'), {w: (s['cached'], s['device'], s['host'], s['storage']) for w, s in t['served'].items()}) for t in d['turns']]\""
+    }
+   ]
+  }
+ ]
+}

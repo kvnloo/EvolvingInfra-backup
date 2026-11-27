@@ -56,7 +56,7 @@ pub struct ProxyConfig {
     /// uploaded images can need ~100 MiB.
     pub max_completions_body_bytes: usize,
     /// `--image-layout-config`: screenshot-aware token ids for token-id
-    /// `/v1/completions` requests with `image_data` (Kimi), see
+    /// `/v1/completions` requests with `image_data` (Kimi, Qwen3.5), see
     /// [`crate::image_layout`]. Loaded once at startup (leaked: lives for
     /// the process). `None`: requests route on the placeholder ids.
     pub image_layout: Option<&'static crate::image_layout::ImageLayoutConfig>,

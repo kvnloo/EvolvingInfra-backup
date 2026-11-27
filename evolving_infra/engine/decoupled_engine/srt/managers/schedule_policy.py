@@ -82,6 +82,7 @@ from decoupled_engine.srt.mem_cache.unified_cache.components import (
     CacheTransferPhase,
     ComponentType,
 )
+from decoupled_engine.srt.mem_cache.unified_cache import pear_gdn_policy
 from decoupled_engine.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from decoupled_engine.srt.model_executor import encoder_swa_replay
 
@@ -740,7 +741,6 @@ class PrefillAdder:
         dllm_config: Optional[DllmConfig] = None,
         waiting_queue_len: int = 0,
         prefill_tile_block_m: int = 64,
-        kv_awaiting_transfer: bool = False,
     ):
         self.page_size = page_size
         # DCP donates a checkpoint only on the kernel chunk grid. A cut off
@@ -752,8 +752,6 @@ class PrefillAdder:
         self.tree_cache = tree_cache
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
         self.running_batch = running_batch
-        # Finished prefills hold KV until decode pulls it (PD prefill).
-        self.kv_awaiting_transfer = kv_awaiting_transfer
         self.new_token_ratio = new_token_ratio
         self.rem_input_tokens = rem_input_tokens - num_mixed_decode_tokens
         self.rem_chunk_tokens = rem_chunk_tokens
@@ -863,6 +861,22 @@ class PrefillAdder:
             self.rem_mamba_slots = self.token_to_kv_pool_allocator.mamba_allocator.schedulable_available_size()
             if self.is_hybrid_ssm_cache:
                 self.rem_mamba_slots += self.tree_cache.mamba_evictable_size()
+        # PEAR GDN cache rules: a state on a locked text cannot be evicted, so
+        # admission counts the state slots a request will hold (its working and
+        # tracking slots and every state its prefill inserts) against the free
+        # and evictable slots, and queues the request when they do not fit.
+        self._pear_gdn_slots = None
+        if (
+            pear_gdn_policy.enabled()
+            and self.is_hybrid_ssm_cache
+            and not self._mamba_slot_cost
+            and getattr(self.tree_cache, "req_to_token_pool", None) is not None
+            and hasattr(self.tree_cache.req_to_token_pool, "mamba_allocator")
+        ):
+            self._pear_gdn_slots = (
+                self.tree_cache.req_to_token_pool.mamba_allocator.schedulable_available_size()
+                + self.tree_cache.mamba_evictable_size()
+            )
 
         self.priority_scheduling_preemption_threshold = (
             priority_scheduling_preemption_threshold
@@ -1050,12 +1064,83 @@ class PrefillAdder:
             return trunc_len
         return trunc_len // self.mamba_chunk_grid * self.mamba_chunk_grid or trunc_len
 
+    def pear_gdn_cut(self, prefix_len: int, chunk_len: int, remaining: int) -> int:
+        """PEAR GDN cache rule 1: end a chunk on a checkpoint position.
+
+        A chunk cut short of the prompt end ends at the last multiple of 8,192
+        inside it, so that the checkpoint state is the forward's final state. A
+        chunk that would end the prompt stops at a checkpoint lying before the
+        prompt's last page boundary, so that one forward never has to keep both
+        a checkpoint and the tail. Returns the (possibly shorter) chunk length.
+        """
+        if not pear_gdn_policy.enabled() or chunk_len <= 0:
+            return chunk_len
+        end = prefix_len + chunk_len
+        if chunk_len < remaining:
+            cut = pear_gdn_policy.last_checkpoint_in(prefix_len, end)
+        else:
+            tail = end // self.page_size * self.page_size
+            cut = pear_gdn_policy.last_checkpoint_in(prefix_len, tail - 1)
+        return cut - prefix_len if cut is not None else chunk_len
+
+    def _pear_gdn_slot_need(self, req: Req) -> int:
+        """State slots a new request takes under the PEAR GDN cache rules: its
+        working state, its two tracking slots, a host-hit load-back slot, one
+        state per checkpoint its prefill and decode pass plus the prompt tail."""
+        pool = self.tree_cache.req_to_token_pool
+        need = 0
+        if not req.kv.holds_mamba:
+            need += 1
+        if req.kv.mamba_ping_pong_track_buffer is None:
+            need += pool.mamba_initial_tracking_slots
+        if req.mamba_host_hit_length:
+            need += 1
+        full_len = len(req.full_untruncated_fill_ids)
+        need += pear_gdn_policy.checkpoints_in(req.prefix_len, full_len) + 1
+        max_new = min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
+        need += pear_gdn_policy.checkpoints_in(full_len, full_len + max_new)
+        return need
+
+    def _pear_gdn_reserve_chunked(self, req: Req) -> None:
+        """Keep the slots of the states a running chunked prefill still inserts."""
+        if self._pear_gdn_slots is None:
+            return
+        full_len = len(req.full_untruncated_fill_ids)
+        self._pear_gdn_slots -= pear_gdn_policy.checkpoints_in(req.prefix_len, full_len) + 1
+
+    def _pear_gdn_kv_realized(self, extend_input_len: int, load_tokens: int = 0) -> bool:
+        """Under the PEAR GDN cache rules, make a request's prefill KV real
+        before admitting it: evict now what the extends of this batch need,
+        this request's included (and the prefix it loads from the host), and
+        admit it only when the allocator holds them. The budget counts
+        evictable KV as free; were that count ever more than eviction can
+        free, the request waits in the queue instead of failing the
+        allocation of the batch."""
+        if self._pear_gdn_slots is None:
+            return True
+        allocator = self.token_to_kv_pool_allocator
+        need = (
+            int(self.cur_rem_token_offset)
+            + self.ceil_paged_tokens(extend_input_len)
+            + self.per_req_token_overhead
+            + self.ceil_paged_tokens(load_tokens)
+        )
+        if allocator.available_size() < need:
+            allocator.evict_to_free_tokens(self.tree_cache, need)
+        missing = need - allocator.available_size()
+        if missing <= 0:
+            return True
+        pear_gdn_policy.DROPS.note_kv_admission_shortfall(missing)
+        return False
+
     def budget_state(self):
         no_token = not self.memory_budget.has_capacity()
         # Gate new mamba slots separately: rem_total_tokens' full_evictable can't
         # cover a mamba slot, which needs mamba-recoverable bytes (see __init__).
         if not no_token and self.rem_mamba_slots is not None:
             no_token = self.rem_mamba_slots <= 0
+        if not no_token and self._pear_gdn_slots is not None:
+            no_token = self._pear_gdn_slots <= 0
         if no_token:
             return AddReqResult.NO_TOKEN
 
@@ -1114,6 +1199,23 @@ class PrefillAdder:
         # Debit every reserved state slot, including the load-back checkpoint.
         if mamba_gap_reserve and self.rem_mamba_slots is not None:
             self.rem_mamba_slots -= mamba_gap_reserve // self._mamba_slot_cost
+        if (
+            self._pear_gdn_slots is not None
+            and not is_chunked_continuation
+            and self.can_run_list
+        ):
+            # Every caller appends the request to can_run_list just before.
+            req = self.can_run_list[-1]
+            self._pear_gdn_slots -= self._pear_gdn_slot_need(req)
+            # Its lock now pins the states of its matched path, which the
+            # evictable count at the start of this round still included.
+            core = getattr(self.tree_cache, "tree_core", None)
+            if req.last_node is not None and hasattr(
+                core, "pear_gdn_states_locked_only_by"
+            ):
+                self._pear_gdn_slots -= core.pear_gdn_states_locked_only_by(
+                    req.last_node
+                )
         self.rem_input_tokens -= compute_charge
 
         if self.dllm_config is not None:
@@ -1368,6 +1470,7 @@ class PrefillAdder:
             _rem_tokens = min(_rem_tokens, self.chunked_req_limit)
 
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
+        self._pear_gdn_reserve_chunked(req)
         _rem_tokens = self.memory_budget.fit_chunk(
             extend_input_len=cand_extend_input_len,
             max_new_tokens=self._swa_new_tokens(req),
@@ -1379,6 +1482,10 @@ class PrefillAdder:
         new_len = self.floor_chunked_tokens(
             min(cand_extend_input_len, _rem_tokens), cand_extend_input_len
         )
+        cut_len = self.pear_gdn_cut(req.prefix_len, new_len, cand_extend_input_len)
+        if cut_len < new_len:
+            new_len = cut_len
+            truncated = True
         # Keep a DSv4 image block whole: the chunk ends before it.
         aligned_len = (
             image_span_aligned_extend_end(
@@ -1404,6 +1511,8 @@ class PrefillAdder:
             max_new_tokens=self._swa_new_tokens(req),
             chunk_limit=self.rem_chunk_tokens,
         ):
+            return req
+        if not self._pear_gdn_kv_realized(new_len):
             return req
         # The continuing chunk must fit. Keep reservation outside assert for -O.
         reserved = self._kv_shard_reserve_scratch(
@@ -1665,13 +1774,10 @@ class PrefillAdder:
         return self._check_prefill_tile_budget(trunc_len), trunc_len
 
     def _defer_staged_for_capacity_if_idle(self, req: Req, *, pool: str) -> None:
-        # Running work, admitted prefills (including continuing chunks) and KV
-        # awaiting a decode transfer can release capacity. Only idle budget
-        # failures should force recomputation.
-        if (
-            self.can_run_list
-            or (self.running_batch is not None and self.running_batch.reqs)
-            or self.kv_awaiting_transfer
+        # Running work and admitted prefills (including continuing chunks) can
+        # release capacity. Only idle budget failures should force recomputation.
+        if self.can_run_list or (
+            self.running_batch is not None and self.running_batch.reqs
         ):
             return
         if self.tree_cache.buffer_pipeline is not None:
@@ -1725,6 +1831,18 @@ class PrefillAdder:
                 ):
                     self.tree_cache.buffer_pipeline.defer_staged_admission(req, "mamba")
                 return AddReqResult.NO_TOKEN
+        if (
+            self._pear_gdn_slots is not None
+            and self._pear_gdn_slot_need(req) > self._pear_gdn_slots
+            and (
+                self.can_run_list
+                or self.new_chunked_req is not None
+                or (self.running_batch is not None and not self.running_batch.is_empty())
+            )
+        ):
+            # An idle engine admits the request anyway: a pool smaller than one
+            # request's states would otherwise never run it.
+            return AddReqResult.NO_TOKEN
         request_slot_reserve = self._request_slot_reserve_for_req(req)
         total_tokens += request_slot_reserve
         if (
@@ -1758,6 +1876,11 @@ class PrefillAdder:
                 if admission is AddReqResult.NO_TOKEN:
                     self._defer_staged_for_capacity_if_idle(req, pool="prefill_budget")
                 return admission
+            if not self._pear_gdn_kv_realized(
+                admission.extend_len,
+                req.host_hit_length,
+            ):
+                return AddReqResult.NO_TOKEN
 
             # A rejected candidate must not report prefillable or queue H2D.
             if (self.prefill_delayer_single_pass is not None) and (
@@ -1930,6 +2053,9 @@ class PrefillAdder:
                 ):
                     return AddReqResult.OTHER
 
+            # A load-back can lengthen the extend (a host hit recomputed).
+            if not self._pear_gdn_kv_realized(admission.extend_len):
+                return AddReqResult.NO_TOKEN
             self._commit_prefill_admission(req, admission, mamba_gap_reserve)
 
         # This verdict controls the next candidate, not the committed request.
@@ -2032,6 +2158,23 @@ class PrefillAdder:
             is_chunked = True
             max_new_tokens = 0
             tile_tokens = extend_len
+
+        if self.dllm_config is None:
+            cut_len = self.pear_gdn_cut(
+                prefix_len,
+                extend_len,
+                len(req.full_untruncated_fill_ids) - prefix_len,
+            )
+            # Only one unfinished chunked request is tracked: a request that
+            # would become a second one runs whole and keeps its tail only.
+            if cut_len < extend_len and (
+                is_chunked
+                or not (has_chunked_req or self.new_chunked_req is not None)
+            ):
+                extend_len = cut_len
+                is_chunked = True
+                max_new_tokens = 0
+                tile_tokens = extend_len
 
         if (verdict := self._check_prefill_tile_budget(tile_tokens)) is not None:
             return verdict

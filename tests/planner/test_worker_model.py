@@ -106,3 +106,25 @@ def test_validation_propagates_counter_edge_uncertainty():
     assert errors["predicted_total_s"] == errors["observed_total_s"]
     assert errors["p95_relative"] == pytest.approx(.5)
     assert errors["worker_total_errors"]["node0"] == pytest.approx(.5)
+
+
+def decode_rows(n=800, start=0.0):
+    """One D worker's busy decode steps: step time 5 ms plus 1 ms per request of the batch."""
+    rows, t = [], start
+    for i in range(n):
+        bs = 1 + i % 7
+        busy = 0.005 + 0.001 * bs
+        rows.append(dict(mode='decode', source='node2', forward_iter=i, launch_bs=bs, busy_interval_s=busy,
+                         spec_num_draft_tokens=8, decode_tokens=bs * 3, launch_seq_lens_sum=bs * 1000,
+                         ts=t + busy, dur_ms=busy * 1000))
+        t += busy
+    return rows, t
+
+
+def test_a_dense_models_decode_steps_fit_with_the_expert_term_at_zero():
+    from evolving_infra.planner.perf_model.worker_model import fit_decode
+    rows, end = decode_rows()
+    fit = fit_decode(rows, start=0.0, end=end, experts=1, top_k=1)
+    step, per_request, expert = fit['coefficients']
+    assert step == pytest.approx(0.005, rel=1e-6) and per_request == pytest.approx(0.001, rel=1e-6)
+    assert expert == 0.0 and len(fit['holdout_coefficients']) == 3

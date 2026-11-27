@@ -37,12 +37,38 @@ Collects one completion per prompt, then verifies on the same endpoint chain:
 
 The JSON report embeds the workload hash, per-request hashes/digests, and the
 ambiguous-reconstruction count so run manifests can pin them.
+
+``--mode model`` checks a chain whose replay lets the model generate (no forced output,
+e.g. DFLASH, which does not take forced_output_token_ids), with the sampling of
+``--temperature/--top-p/--top-k``:
+
+1. Round trip — token prompts come back as the same prompt IDs and every request returns
+   exactly ``max_tokens`` IDs under ignore_eos.
+2. Verify boundaries — native ``/generate`` returns exactly ``1, 2, W-1, W, W+1, 2W+1``
+   tokens, and every request with a verify round reports ``W-1`` proposed draft tokens
+   per round (``spec_num_proposed_drafts == spec_verify_ct * (W-1)``).
+3. Mixed batch — one request whose logit bias excludes the two sentinel IDs runs together
+   with requests of the boundary lengths whose logit bias makes one sentinel certain.
+   Each must follow only its own sampling parameters: the sentinel requests return only
+   their sentinel and the excluding request none; all lengths are exact.
+4. Two Trie replays in model mode with the same sampling, each followed by a native
+   request per prompt: prompt IDs and output lengths identical across the runs (outputs
+   may differ when sampling).
+
+``--transport generate`` sends everything to the native ``/generate`` (for SGLang Model
+Gateway, whose ``/v1/completions`` takes text only): prompts are tokenized with
+``--tokenizer``, and a server that does not echo prompt IDs has its prompt lengths checked.
+Where the chain drops ``logit_bias`` (that gateway forwards only its own sampling fields),
+``--mixed-batch-check lengths`` runs the mixed batch without sentinels and checks exact
+lengths and verify-round counters only. Width evidence is checked where the server reports
+proposed draft tokens.
 """
 
 from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import errno
 import hashlib
 import json
 import math
@@ -136,15 +162,20 @@ def _native_generate(
     label: str,
     forced: list[int] | None = None,
     forbidden_tokens: set[int] | None = None,
+    sampling: dict[str, Any] | None = None,
+    favored_token: int | None = None,
 ) -> dict[str, Any]:
     sampling_params: dict[str, Any] = {
-        "temperature": 0.0,
-        "top_p": 1.0,
-        "top_k": 1,
+        **(sampling or {"temperature": 0.0, "top_p": 1.0, "top_k": 1}),
         "n": 1,
         "ignore_eos": True,
         "max_new_tokens": max_new_tokens,
     }
+    if favored_token is not None:
+        if forced is not None or forbidden_tokens:
+            raise ValueError("A favored-token probe takes no forced or forbidden tokens")
+        # A finite bias large enough that the token is certain under any temperature.
+        sampling_params["logit_bias"] = {str(favored_token): 1e9}
     if forced is not None:
         if len(forced) != max_new_tokens:
             raise ValueError(f"{label}: forced length does not match max_new_tokens")
@@ -625,6 +656,285 @@ def _trie_replay_gate(
     }
 
 
+def _spec_evidence(body: dict[str, Any], tokens: int, width: int, require: bool, label: str) -> dict[str, Any]:
+    """Speculative counters of one native response; W-1 proposed draft tokens per verify round."""
+    meta = body.get("meta_info") or {}
+    stats = {key: meta.get(key) for key in ("spec_verify_ct", "spec_num_proposed_drafts",
+                                            "spec_num_correct_drafts", "spec_accept_sequence_digest")}
+    verify, proposed = stats["spec_verify_ct"], stats["spec_num_proposed_drafts"]
+    if require and tokens > 1 and not (type(verify) is int and verify >= 1):
+        raise RuntimeError(f"{label}: no verify round reported for {tokens} generated tokens")
+    if type(verify) is int and verify >= 1 and proposed is not None:
+        if proposed != verify * (width - 1):
+            raise RuntimeError(
+                f"{label}: {proposed} proposed draft tokens in {verify} verify rounds, "
+                f"not {width - 1} per round (verify width {width})")
+        if not 0 <= (stats["spec_num_correct_drafts"] or 0) <= proposed:
+            raise RuntimeError(f"{label}: accepted draft tokens exceed the proposed ones")
+    return stats
+
+
+def _model_result(body, prompt_ids, tokens, width, require, label) -> dict[str, Any]:
+    output_ids = _native_output_ids(body, label)
+    if len(output_ids) != tokens:
+        raise RuntimeError(f"{label}: {len(output_ids)} output tokens, requested {tokens} with ignore_eos")
+    echoed = _native_prompt_ids(body)
+    if echoed is None:
+        # A chain that does not echo prompt IDs (a gateway dropping return_prompt_token_ids).
+        if (body.get("meta_info") or {}).get("prompt_tokens") != len(prompt_ids):
+            raise RuntimeError(f"{label}: prompt length differs from the sent prompt")
+    elif echoed != prompt_ids:
+        raise RuntimeError(f"{label}: prompt_token_ids did not round-trip")
+    return {"output_tokens": len(output_ids), "prompt_ids_blake2b": _blake2b_of_ids(prompt_ids),
+            "output_ids_blake2b": _blake2b_of_ids(output_ids),
+            "spec": _spec_evidence(body, tokens, width, require, label)}, output_ids
+
+
+def _model_collect(api: OpenAI, model: str, prompt: Any, max_tokens: int,
+                   sampling: dict[str, Any]) -> dict[str, Any]:
+    response = api.completions.create(
+        model=model, prompt=prompt, max_tokens=max_tokens,
+        temperature=sampling["temperature"], top_p=sampling["top_p"],
+        extra_body={"return_token_ids": True, "top_k": sampling["top_k"], "ignore_eos": True},
+    )
+    choice = response.choices[0]
+    prompt_ids = _extra_field(choice, "prompt_token_ids")
+    output_ids = _extra_field(choice, "token_ids")
+    if not isinstance(prompt_ids, list) or not prompt_ids:
+        raise RuntimeError("the endpoint did not return prompt_token_ids")
+    if not isinstance(output_ids, list) or len(output_ids) != max_tokens:
+        raise RuntimeError(f"the endpoint returned {len(output_ids or [])} token_ids, requested {max_tokens}")
+    return {"prompt_token_ids": prompt_ids, "output_token_ids": output_ids}
+
+
+def _generate_collect(client, native_base, prompt_ids, max_tokens, sampling, width) -> dict[str, Any]:
+    """One /generate request of a token prompt: its prompt and output IDs."""
+    label = "generate collect"
+    body = _native_generate(client, native_base, prompt_ids, max_tokens, label=label, sampling=sampling)
+    result, output_ids = _model_result(body, prompt_ids, max_tokens, width, False, label)
+    del result
+    return {"prompt_token_ids": list(prompt_ids), "output_token_ids": output_ids}
+
+
+def _model_boundary_probe(client, native_base, trace, width, sampling, require) -> dict[str, Any]:
+    requests = []
+    for length in _boundary_lengths(width):
+        label = f"model boundary length {length}"
+        body = _native_generate(client, native_base, trace["prompt_token_ids"], length,
+                                label=label, sampling=sampling)
+        result, _ = _model_result(body, trace["prompt_token_ids"], length, width, require, label)
+        requests.append({"length": length, **result})
+    return {"verify_width": width, "lengths": _boundary_lengths(width), "requests": requests,
+            "status": "pass"}
+
+
+def _model_mixed_batch_probe(client, native_base, trace, width, sampling, require,
+                             lag_mode="strict", check="bias") -> dict[str, Any]:
+    """Sentinel-certain and sentinel-excluding requests in one batch keep their own parameters.
+
+    ``check="lengths"`` (a chain that drops logit_bias) sends the same batch without biases and
+    checks exact lengths and verify-round counters only.
+    """
+    prompt_ids = trace["prompt_token_ids"]
+    lengths = _boundary_lengths(width)
+    normal_tokens = max(8 * width + 1, 64)
+    alphabet = set(_FORCED_ALPHABET) if check == "bias" else set()
+    jobs = [(f"favored-{length}", length, _FORCED_ALPHABET[variant % 2] if check == "bias" else None)
+            for variant, length in enumerate(lengths)] + [("normal", normal_tokens, None)]
+    barrier = threading.Barrier(len(jobs))
+
+    def run_one(label, length, favored):
+        barrier.wait(timeout=30)
+        started = time.monotonic()
+        body = _native_generate(client, native_base, prompt_ids, length, label=f"mixed-batch {label}",
+                                sampling=sampling, favored_token=favored,
+                                forbidden_tokens=alphabet if favored is None and alphabet else None)
+        finished = time.monotonic()
+        result, output_ids = _model_result(body, prompt_ids, length, width, require,
+                                           f"mixed-batch {label}")
+        if favored is not None and output_ids != [favored] * length:
+            raise RuntimeError(f"mixed-batch {label}: output left its certain sentinel {favored}: "
+                               f"{output_ids[:8]} (a chain that drops logit_bias needs "
+                               "--mixed-batch-check lengths)")
+        if label == "normal" and set(output_ids) & alphabet:
+            raise RuntimeError("mixed-batch normal output contains sentinel IDs it excluded; "
+                               "sampling parameters leaked between requests")
+        return {"label": label, "kind": "normal" if label == "normal" else "favored",
+                "favored_token": favored, "started": started, "finished": finished, **result}
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+        results = [f.result() for f in [pool.submit(run_one, *job) for job in jobs]]
+    start_zero = min(r["started"] for r in results)
+    spread_ms = (max(r["started"] for r in results) - start_zero) * 1000
+    if spread_ms > 1000:
+        raise RuntimeError(f"mixed-batch requests did not start together: spread {spread_ms:.3f} ms")
+    normal = next(r for r in results if r["kind"] == "normal")
+    lag_ms = (normal["finished"] - max(r["finished"] for r in results if r["kind"] == "favored")) * 1000
+    if lag_ms <= 0 and lag_mode == "strict":
+        raise RuntimeError("mixed-batch normal request finished before the sentinel requests")
+    return {
+        "verify_width": width, "lengths": lengths, "normal_tokens": normal_tokens, "check": check,
+        "start_spread_ms": round(spread_ms, 3), "completion_lag_mode": lag_mode,
+        "normal_completion_lag_after_all_favored_ms": round(lag_ms, 3),
+        "requests": [{k: v for k, v in r.items() if k not in ("started", "finished")}
+                     | {"start_offset_ms": round((r["started"] - start_zero) * 1000, 3),
+                        "latency_ms": round((r["finished"] - r["started"]) * 1000, 3)}
+                     for r in sorted(results, key=lambda r: r["label"])],
+        "status": "pass",
+    }
+
+
+def _model_trie_gate(endpoint, model, api_key, traces, sampling, transport="openai") -> dict[str, Any]:
+    """Model-mode strict replay of every trace through the Trie client with the given sampling."""
+    replay_traces = [
+        ReplayTrace(trace_id=f"conformance/model-replay-{index}",
+                    metadata={"routing_key": f"conformance-session-{index}"},
+                    events=[Generate(max_tokens=len(trace["output_token_ids"]),
+                                     recorded_prompt_token_ids=trace["prompt_token_ids"],
+                                     source_model=model)])
+        for index, trace in enumerate(traces)
+    ]
+    result = Client(endpoint=endpoint, model=model, api_key=api_key, max_retries=0, timeout=600,
+                    replay_output_mode="model", transport=transport, **sampling).sync_run(
+        replay_traces, concurrency=1, duration=600, replay_once=True, drain_timeout=600,
+        stream=False, context_source="recorded", strict_replay=True)
+    if result.failed_requests or result.completed_requests != len(traces):
+        raise RuntimeError(f"trie model-mode replay gate failed: {result}")
+    return {"completed_requests": result.completed_requests, "failed_requests": result.failed_requests}
+
+
+def run_model_mode(args, prompts) -> dict[str, Any]:
+    sampling = {"temperature": args.temperature, "top_p": args.top_p, "top_k": args.top_k}
+    width, require = args.verify_width, args.require_accept_digest
+    transport = getattr(args, "transport", "openai")
+    native_base = _native_base(args.endpoint)
+    if transport == "generate":
+        from transformers import AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(args.tokenizer)
+        with httpx.Client(timeout=600) as native_client:
+            traces = [_generate_collect(native_client, native_base,
+                                        tokenizer(p, add_special_tokens=False).input_ids,
+                                        args.max_tokens, sampling, width) for p in prompts]
+            for trace in traces:  # the token prompt again: same length, exact output length
+                _generate_collect(native_client, native_base, trace["prompt_token_ids"], args.max_tokens,
+                                  sampling, width)
+    else:
+        api = OpenAI(base_url=args.endpoint, api_key=args.api_key, timeout=600)
+        traces = [_model_collect(api, args.model, p, args.max_tokens, sampling) for p in prompts]
+        for trace in traces:  # round trip of the token prompt through the OpenAI route
+            again = _model_collect(api, args.model, trace["prompt_token_ids"], args.max_tokens, sampling)
+            if again["prompt_token_ids"] != trace["prompt_token_ids"]:
+                raise RuntimeError("round trip: a token prompt came back as different prompt IDs")
+    workload = [{"prompt": p, "prompt_token_ids": t["prompt_token_ids"]} for p, t in zip(prompts, traces)]
+    workload_blake2b = _workload_hash(workload)
+    with httpx.Client(timeout=600) as native_client:
+        boundary = _model_boundary_probe(native_client, native_base, traces[0], width, sampling, require)
+        mixed = _model_mixed_batch_probe(native_client, native_base, traces[0], width, sampling,
+                                         require, lag_mode=args.mixed_batch_lag,
+                                         check=getattr(args, "mixed_batch_check", "bias"))
+        runs = []
+        for repeat in range(2):
+            gate = _model_trie_gate(args.endpoint, args.model, args.api_key, traces, sampling,
+                                    "sglang_generate" if transport == "generate" else "openai")
+            per_request = []
+            for index, trace in enumerate(traces):
+                label = f"model replay {repeat} trace {index}"
+                body = _native_generate(native_client, native_base, trace["prompt_token_ids"],
+                                        args.max_tokens, label=label, sampling=sampling)
+                per_request.append(_model_result(body, trace["prompt_token_ids"], args.max_tokens,
+                                                 width, require, label)[0])
+            runs.append({"repeat": repeat, "trie_gate": gate, "requests": per_request})
+    for first, second in zip(runs[0]["requests"], runs[1]["requests"]):
+        if (first["prompt_ids_blake2b"], first["output_tokens"]) != (
+                second["prompt_ids_blake2b"], second["output_tokens"]):
+            raise RuntimeError("two model-mode replays sent different prompts or lengths")
+    if _workload_hash(workload) != workload_blake2b:
+        raise RuntimeError("workload content hash changed during the run")
+    return {
+        "mode": "model", "transport": transport, "sentinel_token_ids": list(_FORCED_ALPHABET),
+        "endpoint": args.endpoint.rstrip("/"), "model": args.model, "max_tokens": args.max_tokens,
+        "prompt_count": len(prompts), "verify_width": width, "sampling": sampling,
+        "require_spec_evidence": require, "workload_blake2b": workload_blake2b,
+        "traces": [{"prompt_tokens": len(t["prompt_token_ids"]), "output_tokens": len(t["output_token_ids"])}
+                   for t in traces],
+        "round_trip_probe": "pass", "boundary_probe": boundary, "mixed_batch_probe": mixed,
+        "runs": runs, "prompt_determinism": "pass",
+        "outputs_identical_across_runs": all(
+            a["output_ids_blake2b"] == b["output_ids_blake2b"]
+            for a, b in zip(runs[0]["requests"], runs[1]["requests"])),
+    }
+
+
+def validate_model_report(report, *, expected_endpoint, expected_model, expected_width,
+                          expected_workload_blake2b, expected_sampling) -> None:
+    """Validate a model-mode report: every gate it records and every count it claims."""
+    def fail(message):
+        raise ValueError(f"invalid model-mode conformance report: {message}")
+
+    if report.get("mode") != "model":
+        fail("not a model-mode report")
+    if report.get("endpoint") != expected_endpoint.rstrip("/") or report.get("model") != expected_model:
+        fail("endpoint or model mismatch")
+    width = report.get("verify_width")
+    if width != expected_width or report.get("sampling") != expected_sampling:
+        fail("verify width or sampling mismatch")
+    if report.get("workload_blake2b") != expected_workload_blake2b:
+        fail("workload_blake2b mismatch")
+    if report.get("round_trip_probe") != "pass" or report.get("prompt_determinism") != "pass":
+        fail("top-level probes did not pass")
+    require = report.get("require_spec_evidence") is True
+    lengths = _boundary_lengths(width)
+
+    def spec_ok(item, tokens, path):
+        spec = item.get("spec") or {}
+        verify, proposed = spec.get("spec_verify_ct"), spec.get("spec_num_proposed_drafts")
+        if require and tokens > 1 and not (type(verify) is int and verify >= 1):
+            fail(f"{path} lacks verify rounds")
+        if type(verify) is int and verify >= 1 and proposed is not None and proposed != verify * (width - 1):
+            fail(f"{path} speculative width evidence mismatch")
+
+    boundary = report.get("boundary_probe") or {}
+    if boundary.get("status") != "pass" or boundary.get("lengths") != lengths:
+        fail("boundary probe configuration mismatch")
+    if [r.get("output_tokens") for r in boundary.get("requests", [])] != lengths:
+        fail("boundary probe lengths are not exact")
+    for i, request in enumerate(boundary["requests"]):
+        spec_ok(request, lengths[i], f"boundary_probe.requests[{i}]")
+    mixed = report.get("mixed_batch_probe") or {}
+    if mixed.get("status") != "pass" or mixed.get("lengths") != lengths:
+        fail("mixed-batch configuration mismatch")
+    if mixed.get("normal_tokens") != max(8 * width + 1, 64):
+        fail("mixed-batch normal length mismatch")
+    if not 0 <= mixed.get("start_spread_ms", -1) <= 1000:
+        fail("mixed-batch requests did not start together")
+    if mixed.get("completion_lag_mode") == "strict" and not mixed.get(
+            "normal_completion_lag_after_all_favored_ms", 0) > 0:
+        fail("mixed-batch timing gate failed")
+    labels = sorted([f"favored-{n}" for n in lengths] + ["normal"])
+    if [r.get("label") for r in mixed.get("requests", [])] != labels:
+        fail("mixed-batch request labels mismatch")
+    for request in mixed["requests"]:
+        tokens = mixed["normal_tokens"] if request["label"] == "normal" else int(request["label"].split("-")[1])
+        if request.get("output_tokens") != tokens:
+            fail(f"mixed-batch {request['label']} length is not exact")
+        spec_ok(request, tokens, f"mixed_batch_probe.{request['label']}")
+    runs = report.get("runs") or []
+    if len(runs) != 2:
+        fail("expected two replay runs")
+    for run in runs:
+        gate = run.get("trie_gate") or {}
+        if gate.get("failed_requests") != 0 or gate.get("completed_requests") != report.get("prompt_count"):
+            fail("a Trie model-mode replay failed")
+        for request in run.get("requests", []):
+            if request.get("output_tokens") != report.get("max_tokens"):
+                fail("a replay request length is not exact")
+            spec_ok(request, report["max_tokens"], "runs.requests")
+    if [r["prompt_ids_blake2b"] for r in runs[0]["requests"]] != [
+            r["prompt_ids_blake2b"] for r in runs[1]["requests"]]:
+        fail("the two replays sent different prompts")
+
+
 def _load_report(path: str) -> dict[str, Any]:
     def no_duplicate_keys(pairs):
         result = {}
@@ -987,12 +1297,33 @@ def main() -> int:
         ),
     )
     parser.add_argument(
+        "--mode",
+        choices=("forced", "model"),
+        default="forced",
+        help=(
+            "forced (default): forced-output strict replay; model: the model generates "
+            "(speculative algorithms without forced output, such as DFLASH), with the "
+            "sampling of --temperature/--top-p/--top-k"
+        ),
+    )
+    parser.add_argument(
+        "--transport", choices=("openai", "generate"), default="openai",
+        help="model mode: openai (/v1/completions plus native /generate) or generate (/generate only)")
+    parser.add_argument("--tokenizer", help="model directory whose tokenizer turns the prompts into IDs "
+                        "(--transport generate)")
+    parser.add_argument(
+        "--mixed-batch-check", choices=("bias", "lengths"), default="bias",
+        help="model mode: bias (sentinel logit biases, default) or lengths (a chain dropping logit_bias)")
+    parser.add_argument("--temperature", type=float, default=0.0, help="model mode sampling")
+    parser.add_argument("--top-p", type=float, default=1.0, help="model mode sampling")
+    parser.add_argument("--top-k", type=int, default=1, help="model mode sampling; -1 = all tokens")
+    parser.add_argument(
         "--verify-width",
-        type=_verify_width_arg,
+        type=int,
         default=6,
         help=(
-            "DSPARK verify width W used by boundary and mixed-batch probes "
-            "(default: 6)"
+            "verify width W (draft tokens per verify round plus one) used by boundary and "
+            "mixed-batch probes (default: 6); forced mode takes 4 to 7"
         ),
     )
     parser.add_argument(
@@ -1032,6 +1363,15 @@ def main() -> int:
         "--sentinel-token-ids", type=_sentinel_ids_arg, default=(0, 1),
         help="Two valid model-vocabulary IDs excluded from normal probe output; recorded in evidence. GLM callers use unused output-head rows, not punctuation IDs 0/1.")
     args = parser.parse_args()
+    if args.mode == "forced":
+        try:
+            _verify_width_arg(str(args.verify_width))
+        except argparse.ArgumentTypeError as error:
+            parser.error(str(error))
+    elif args.verify_width < 2:
+        parser.error("verify width must be at least 2")
+    if args.transport == "generate" and (args.mode != "model" or (not args.tokenizer and not args.validate_report)):
+        parser.error("--transport generate needs --mode model and --tokenizer")
     global _FORCED_ALPHABET
     _FORCED_ALPHABET = args.sentinel_token_ids
     global _NATIVE_CAPTURE_PATH
@@ -1047,6 +1387,15 @@ def main() -> int:
             )
         try:
             report = _load_report(args.validate_report)
+            if args.mode == "model":
+                validate_model_report(
+                    report, expected_endpoint=args.endpoint, expected_model=args.model,
+                    expected_width=args.verify_width,
+                    expected_workload_blake2b=args.expected_workload_blake2b,
+                    expected_sampling={"temperature": args.temperature, "top_p": args.top_p,
+                                       "top_k": args.top_k})
+                print(f"CONFORMANCE_REPORT_VALID {args.validate_report}")
+                return 0
             validate_report(
                 report,
                 expected_endpoint=args.endpoint,
@@ -1066,6 +1415,9 @@ def main() -> int:
         "Return one short sentence about the weather.",
         "List three prime numbers separated by commas.",
     ]
+
+    if args.mode == "model":
+        return _write_report(run_model_mode(args, prompts), args.output)
 
     api = OpenAI(base_url=args.endpoint, api_key=args.api_key, timeout=600)
     native_base = _native_base(args.endpoint)
@@ -1167,20 +1519,33 @@ def main() -> int:
         "runs": runs,
         "determinism": "pass",
     }
+    return _write_report(report, args.output)
+
+
+def _write_report(report: dict[str, Any], output: str | None) -> int:
     rendered = json.dumps(report, indent=2, sort_keys=True)
     print(rendered)
-    if args.output:
-        path = pathlib.Path(args.output)
+    if output:
+        path = pathlib.Path(output)
         temporary = path.with_name(
             f"{path.name}.tmp.{os.getpid()}.{time.time_ns()}"
         )
         try:
-            with temporary.open("x") as output:
-                output.write(rendered)
-                output.write("\n")
-                output.flush()
-                os.fsync(output.fileno())
-            os.link(temporary, path)
+            with temporary.open("x") as handle:
+                handle.write(rendered)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            try:
+                os.link(temporary, path)  # never replaces an existing report
+            except OSError as error:
+                # Some network volumes (Modal's) refuse hard links; rename instead, still
+                # refusing to replace a report that exists.
+                if error.errno not in (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV):
+                    raise
+                if path.exists():
+                    raise FileExistsError(path) from error
+                os.rename(temporary, path)
             directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
             try:
                 os.fsync(directory_fd)

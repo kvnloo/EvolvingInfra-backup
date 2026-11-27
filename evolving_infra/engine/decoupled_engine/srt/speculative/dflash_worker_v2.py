@@ -92,6 +92,10 @@ from decoupled_engine.srt.speculative.lilicorr_utils import (
     resolve_sampling_enabled,
     target_input_embeddings,
 )
+from decoupled_engine.srt.speculative import pear_keyed_sampler as _pks
+from decoupled_engine.srt.speculative import pear_tree as _ptree
+from decoupled_engine.srt.speculative import pear_verify_budget as _pvb
+from decoupled_engine.srt.speculative.pear_lattice_dump import LatticeDump
 from decoupled_engine.srt.speculative.spec_info import SpeculativeAlgorithm
 from decoupled_engine.srt.speculative.spec_sampling_mask import (
     SpeculativeSamplingMaskCapture,
@@ -234,13 +238,15 @@ def _is_all_greedy(sampling_info) -> bool:
     return sampling_info is None or sampling_info.is_all_greedy
 
 
-def _selector_lattice(draft_model, pred_hidden, anchor_token_ids):
+def _selector_lattice(draft_model, pred_hidden, anchor_token_ids, unary_out=None):
     # Flattened to [N, H] and viewed back because the radix top-k kernel is 2D.
     bs, num_pred = pred_hidden.shape[0], pred_hidden.shape[1]
     candidate_ids, unary_logits = draft_model.compute_candidates(
         pred_hidden.reshape(-1, pred_hidden.shape[-1])
     )
     candidate_ids = candidate_ids.view(bs, num_pred, -1)
+    if unary_out is not None:  # the lattice recorder keeps the candidates' own scores
+        unary_out[:bs].copy_(unary_logits.view(bs, num_pred, -1))
     return candidate_ids, draft_model.candidate_selector.build_lattice(
         candidate_ids=candidate_ids,
         unary_logits=unary_logits.view(bs, num_pred, -1),
@@ -264,6 +270,29 @@ class _SelectorDraftSampler:
         self.block_size = int(block_size)
         self.sampling_enabled = sampling_enabled
         max_bs, gamma, top_k = int(max_bs), self.block_size - 1, self.selector.top_k
+        # SGLANG_PEAR_TREE: the tree is built in-graph into these static buffers.
+        self.tree_cfg = _ptree.tree_config()
+        self.tree_out = None
+        self.tree_inv_temps = None
+        if self.tree_cfg is not None:
+            self.tree_out = _ptree.alloc_tree_buffers(max_bs, self.block_size, device)
+            self.tree_inv_temps = self.tree_cfg.inv_temps(gamma, device)
+            if self.tree_cfg.calib:
+                _ptree.calib_table(device)
+        # SGLANG_PEAR_LATTICE_DUMP: the lattice of the replayed step, read after it.
+        self.lattice_out = None
+        if LatticeDump.enabled():
+            self.lattice_out = {
+                "cands": torch.zeros(
+                    (max_bs, gamma, top_k), dtype=torch.int64, device=device
+                ),
+                "unary": torch.zeros(
+                    (max_bs, gamma, top_k), dtype=torch.float32, device=device
+                ),
+                "scores": torch.zeros(
+                    (max_bs, gamma, top_k, top_k), dtype=torch.float32, device=device
+                ),
+            }
         self.out = torch.empty((max_bs * gamma,), dtype=torch.int64, device=device)
         # Written by the host before replay, or read after it; the addresses are
         # baked into the captured graph.
@@ -299,7 +328,31 @@ class _SelectorDraftSampler:
         bs = hidden_states.shape[0] // self.block_size
         block_ids = input_ids.view(bs, self.block_size)
         hs = hidden_states.view(bs, self.block_size, -1)[:, 1:, :]  # pos 0 = anchor
-        candidate_ids, scores = _selector_lattice(self.draft_model, hs, block_ids[:, 0])
+        lattice = self.lattice_out
+        candidate_ids, scores = _selector_lattice(
+            self.draft_model,
+            hs,
+            block_ids[:, 0],
+            unary_out=lattice["unary"] if lattice is not None else None,
+        )
+        if lattice is not None:
+            lattice["cands"][:bs].copy_(candidate_ids)
+            lattice["scores"][:bs].copy_(scores)
+        if self.tree_cfg is not None:  # SGLANG_PEAR_TREE
+            tree = _ptree.slice_buffers(self.tree_out, bs)
+            _ptree.build_tree(
+                scores,
+                candidate_ids,
+                block_ids[:, 0],
+                n_nodes=self.block_size,
+                inv_temps=self.tree_inv_temps,
+                calib=self.tree_cfg.calib,
+                out=tree,
+            )
+            self.out[: bs * (self.block_size - 1)].copy_(
+                tree["tokens"][:, 1:].reshape(-1)
+            )
+            return
         # In-graph philox draw: each replay advances the generator and redraws.
         tokens, q_rows = self.selector.sample_path(
             candidate_ids=candidate_ids,
@@ -614,6 +667,187 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._target_logits_processor = self._defer_target_verify_gather()
+        self._init_pear_tree()
+
+    def _init_pear_tree(self) -> None:
+        """SGLANG_PEAR_TREE: verify a best-first tree on the selector lattice."""
+        self._tree_cfg = _ptree.tree_config()
+        self._tree_step: Optional[dict] = None
+        self._tree_eager: Optional[dict] = None
+        self._tree_acc: List[dict] = []
+        self._tree_acc_slot = 0
+        self._tree_kv: Optional[_ptree.PathKVCommitter] = None
+        self._keyed_seeds: Optional[_pks.SeedTable] = None
+        self._lattice_dump = LatticeDump.create(self.device)
+        self._eager_lattice: Optional[dict] = None
+        self._tree_packer: Optional[_pvb.TreePacker] = None
+        if self._tree_cfg is None:
+            return
+        if self.selector is None or self._is_domino or self.lilicorr is not None:
+            raise ValueError(
+                "SGLANG_PEAR_TREE needs a DFlash2 draft with a candidate selector."
+            )
+        if self.use_compact_draft_cache:
+            raise ValueError(
+                "SGLANG_PEAR_TREE does not support --speculative-draft-window-size."
+            )
+        if get_parallel().attn_dp_enabled:
+            raise ValueError("SGLANG_PEAR_TREE does not support dp attention.")
+        if not 2 <= int(self.block_size) <= 32:
+            raise ValueError(
+                "SGLANG_PEAR_TREE needs 2 <= --speculative-num-draft-tokens <= 32, "
+                f"got {self.block_size}."
+            )
+        if self._tree_cfg.calib:
+            _ptree.calib_table(self.device)
+        if _pvb.budget_table() is not None:
+            # The target's verify graphs pack the rows of the batch-wide budget.
+            self._tree_packer = _pvb.TreePacker(int(self.block_size), self.device)
+            self.model_runner.capture_head_hooks.append(self._tree_packer.head_hook)
+        if get_parallel().tp_rank == 0:
+            logger.info(
+                "PEAR tree verify: %d nodes per request, edge temperature %s, "
+                "calibrated=%s, GDN=%s, keyed sampler=%s, verify budget=%s.",
+                int(self.block_size),
+                self._tree_cfg.temp,
+                self._tree_cfg.calib,
+                self._tree_cfg.gdn,
+                envs.SGLANG_PEAR_KEYED_SAMPLER.get(),
+                envs.SGLANG_PEAR_VERIFY_BUDGET.get() or "none",
+            )
+
+    def _tree_graph_bs(self, batch: ScheduleBatch, bs: int) -> Optional[int]:
+        """The batch size of the target verify graph this batch replays, or None (eager).
+
+        Every batch the runner can replay gets its graph size here (a batch the runner then
+        runs eagerly drops its pack), so a packed graph never replays without its pack."""
+        runner = getattr(self.model_runner, "decode_cuda_graph_runner", None)
+        if runner is None:
+            return None
+        capture_bs = getattr(runner, "capture_bs", None)
+        if not capture_bs or bs > max(capture_bs):
+            return None
+        return min(c for c in capture_bs if c >= bs)
+
+    def _tree_eager_buffers(self, bs: int) -> dict:
+        cap = 0 if self._tree_eager is None else self._tree_eager["tokens"].shape[0]
+        if cap < bs:
+            self._tree_eager = _ptree.alloc_tree_buffers(
+                max(bs, 2 * cap), int(self.block_size), self.device
+            )
+        return _ptree.slice_buffers(self._tree_eager, bs)
+
+    def _tree_accept_buffers(self, bs: int) -> dict:
+        # Two sets: a step's out_tokens / bonus stay live while the next is filled.
+        cap = 0 if not self._tree_acc else self._tree_acc[0]["accept_len"].shape[0]
+        if cap < bs:
+            self._tree_acc = [
+                _ptree.alloc_accept_buffers(
+                    max(bs, 2 * cap), int(self.block_size), self.device
+                )
+                for _ in range(2)
+            ]
+        slot = self._tree_acc_slot
+        self._tree_acc_slot = (slot + 1) % 2
+        return _ptree.slice_buffers(self._tree_acc[slot], bs)
+
+    def _tree_claim_slots(self, batch: ScheduleBatch, *, extended: bool) -> None:
+        """Kernel B keeps a pending commit per mamba slot. An extend writes a fresh state
+        into its slots; a decode request whose slot this engine did not extend or verify
+        for it (a state imported from another engine, or reloaded into another slot)
+        starts with no pending commit either."""
+        if self._tree_cfg is None or self._tree_cfg.gdn != "b":
+            return
+        lin = getattr(self.model_runner.attn_backend, "linear_attn_backend", None)
+        claim = getattr(lin, "pear_tree_claim_slots", None)
+        if claim is not None and batch.reqs:
+            claim(batch.reqs, batch.req_pool_indices, extended=extended)
+
+    def _tree_on_decode_start(self, batch: ScheduleBatch) -> None:
+        self._tree_claim_slots(batch, extended=False)
+
+    def _check_tree_batch(self, batch: ScheduleBatch) -> None:
+        """Tree mode serves greedy requests, and sampled ones through the keyed sampler."""
+        if batch.has_grammar:
+            raise NotImplementedError("SGLANG_PEAR_TREE does not support grammar.")
+        sampling_info = batch.sampling_info
+        # Verify rows do not see their in-tree prefix, so penalties cannot apply.
+        reason = _pks.unsupported_reason(batch.reqs, sampling_info)
+        if reason is not None:
+            raise NotImplementedError(f"SGLANG_PEAR_TREE does not support {reason}.")
+        if _is_all_greedy(sampling_info):
+            return
+        if not envs.SGLANG_PEAR_KEYED_SAMPLER.get():
+            raise NotImplementedError(
+                "SGLANG_PEAR_TREE serves sampled requests only with "
+                "SGLANG_PEAR_KEYED_SAMPLER=1."
+            )
+
+    def _tree_predictions(
+        self,
+        *,
+        batch: ScheduleBatch,
+        logits: Optional[torch.Tensor],
+        target_predict: Optional[torch.Tensor],
+        prefix_lens: torch.Tensor,
+        depth: torch.Tensor,
+        draft_input,
+        bs: int,
+        pack=None,
+    ) -> torch.Tensor:
+        """The target's token after every node: argmax for greedy batches, the keyed draw
+        for sampled ones; -1 for nodes a batch-wide budget did not verify. Broadcast from
+        rank 0 so every rank accepts the same path."""
+        n = int(self.block_size)
+        sampling_info = batch.sampling_info
+        if pack is not None:
+            # Packed rows (a batch-wide budget): the live requests' rows come first.
+            live = min(pack.rows - (pack.bs_graph - bs), bs * n)
+            p2d = pack.p2d[:live]
+            if target_predict is not None:
+                # Greedy rows whose argmax ran on the vocab shards.
+                draws = target_predict.view(-1)[:live]
+            elif _is_all_greedy(sampling_info):
+                draws = torch.argmax(logits[:live], dim=-1)
+            else:
+                rows_logits = logits[:live]
+                if self._keyed_seeds is None:
+                    self._keyed_seeds = _pks.SeedTable(
+                        self.model_runner.req_to_token_pool.size, self.device
+                    )
+                flat_pos = (prefix_lens.view(bs, 1).to(torch.int64) + depth).view(-1)
+                draws = _pks.sample_rows(
+                    rows_logits,
+                    sampling_info,
+                    req_of_row=torch.div(p2d, n, rounding_mode="floor"),
+                    seeds=self._keyed_seeds.gather(batch.reqs, batch.req_pool_indices),
+                    positions=flat_pos[p2d],
+                    draft_input=draft_input,
+                )
+            pred = torch.full((bs * n,), -1, dtype=torch.int64, device=draws.device)
+            pred.index_copy_(0, p2d, draws.to(torch.int64))
+            pred = pred.view(bs, n)
+        elif target_predict is not None:
+            pred = target_predict.view(bs, n)
+        elif _is_all_greedy(sampling_info):
+            pred = torch.argmax(logits, dim=-1).view(bs, n)
+        else:
+            if self._keyed_seeds is None:
+                self._keyed_seeds = _pks.SeedTable(
+                    self.model_runner.req_to_token_pool.size, self.device
+                )
+            pred = _pks.sample_nodes(
+                logits,
+                sampling_info,
+                bs=bs,
+                n_nodes=n,
+                seeds=self._keyed_seeds.gather(batch.reqs, batch.req_pool_indices),
+                positions=prefix_lens.view(bs, 1).to(torch.int64) + depth,
+                draft_input=draft_input,
+            )
+        pred = pred.to(torch.int64).contiguous()
+        self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, pred)
+        return pred
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
         processors = [
@@ -1491,9 +1725,33 @@ class DFlashWorkerV2(BaseSpecWorker):
         pred_hidden = draft_hidden[:, 1:, :]  # [bs, block_size-1, H]
         num_pred = pred_hidden.shape[1]
 
-        candidate_ids, scores = _selector_lattice(
-            draft_model, pred_hidden, anchor_token_ids
+        unary = (
+            torch.empty(
+                (bs, num_pred, int(self.selector.top_k)),
+                dtype=torch.float32,
+                device=pred_hidden.device,
+            )
+            if self._lattice_dump is not None
+            else None
         )
+        candidate_ids, scores = _selector_lattice(
+            draft_model, pred_hidden, anchor_token_ids, unary_out=unary
+        )
+        if self._lattice_dump is not None:
+            self._eager_lattice = {"cands": candidate_ids, "unary": unary, "scores": scores}
+        if self._tree_cfg is not None:  # SGLANG_PEAR_TREE
+            tree = self._tree_eager_buffers(bs)
+            _ptree.build_tree(
+                scores,
+                candidate_ids,
+                anchor_token_ids,
+                n_nodes=int(self.block_size),
+                inv_temps=self._tree_cfg.inv_temps(num_pred, pred_hidden.device),
+                calib=self._tree_cfg.calib,
+                out=tree,
+            )
+            self._tree_step = tree
+            return tree["tokens"][:, 1:]
         device = pred_hidden.device
         # Clamped like DSpark so greedy rows don't divide by zero.
         temperatures = (
@@ -2089,19 +2347,26 @@ class DFlashWorkerV2(BaseSpecWorker):
         seq_lens_pre_verify: torch.Tensor,
         seq_lens_post_verify: torch.Tensor,
         commit_lens: torch.Tensor,
+        tree_acc: Optional[dict] = None,
     ) -> None:
         """Commit Mamba intermediate states for accepted verify steps.
 
         During TARGET_VERIFY, Mamba kernels run with `disable_state_update=True` and
         cache per-step intermediate states. After acceptance, we need to commit the
         state corresponding to each request's last accepted step.
+
+        With a tree (``tree_acc``), the committed state is the accepted leaf's and a
+        track boundary at depth d is the state after the path node at depth d.
         """
         if not self._need_mamba_verify_commit:
             return
         attn_backend = self.target_worker.model_runner.attn_backend
 
         last_correct_step_indices = commit_lens.to(torch.int64) - 1
+        if tree_acc is not None:
+            last_correct_step_indices = tree_acc["leaf"]
         mamba_steps_to_track = None
+        tree_track_depth = None
 
         if batch.mamba_track_indices is not None:
             mamba_track_interval = mamba_track_grid(batch.tree_cache.page_size)
@@ -2116,20 +2381,40 @@ class DFlashWorkerV2(BaseSpecWorker):
             can_track_mask = to_track_mask & (
                 to_track_ith < commit_lens.to(to_track_ith.dtype)
             )
+            track_step = to_track_ith.to(torch.int64)
+            if tree_acc is not None:
+                # depth -> the node at that depth on the accepted path
+                path = tree_acc["path"]
+                track_step = path.gather(
+                    1, track_step.clamp(0, path.shape[1] - 1).unsqueeze(1)
+                ).squeeze(1)
+                tree_track_depth = torch.where(
+                    can_track_mask,
+                    to_track_ith.to(torch.int64),
+                    torch.full_like(to_track_ith, -1, dtype=torch.int64),
+                )
             mamba_steps_to_track = torch.where(
                 can_track_mask,
-                to_track_ith.to(torch.int64),
+                track_step,
                 torch.full_like(to_track_ith, -1, dtype=torch.int64),
             )
 
         model_runner = self.target_worker.model_runner
         if hasattr(attn_backend, "update_mamba_state_after_mtp_verify"):
+            tree_kwargs = {}
+            if tree_acc is not None:
+                tree_kwargs = dict(
+                    tree_path=tree_acc["path"],
+                    tree_accept_len=tree_acc["accept_len"],
+                    tree_track_depth=tree_track_depth,
+                )
             attn_backend.update_mamba_state_after_mtp_verify(
                 last_correct_step_indices=last_correct_step_indices,
                 mamba_track_indices=batch.mamba_track_indices,
                 mamba_steps_to_track=mamba_steps_to_track,
                 model=model_runner.model,
                 req_pool_indices=batch.req_pool_indices[: commit_lens.shape[0]],
+                **tree_kwargs,
             )
 
     def _ensure_accept_bonus_buffers(self, bs: int) -> None:
@@ -2362,6 +2647,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             batch_output.new_seq_lens = new_seq_lens
             if on_publish is not None:
                 on_publish(batch_output.new_seq_lens)
+            if batch.forward_mode.is_extend() and not batch.forward_mode.is_mixed():
+                self._tree_claim_slots(batch, extended=True)
 
             # An idle DP rank runs the empty target prefill above to stay in
             # the DP collective, but must skip the draft KV materialization,
@@ -2484,6 +2771,11 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         bs = len(batch.seq_lens)
         device = self.device
+        tree_mode = self._tree_cfg is not None
+        if tree_mode:
+            self._check_tree_batch(batch)
+            self._tree_step = None
+            self._tree_on_decode_start(batch)
 
         # --- 1) Draft a fixed block with the draft model.
         target_model = self.target_worker.model_runner.model
@@ -2733,7 +3025,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_next = self._draft_sampler.out[
                 : bs * (int(self.block_size) - 1)
             ].view(bs, int(self.block_size) - 1)
-            if (
+            if tree_mode:
+                self._tree_step = _ptree.slice_buffers(self._draft_sampler.tree_out, bs)
+            elif (
                 self.selector is not None
                 and not _is_all_greedy(batch.sampling_info)
                 and self._selector_sampling_enabled
@@ -2811,6 +3105,24 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
 
+        tree_step = None
+        if tree_mode:
+            tree_step = self._tree_step
+            if tree_step is None:
+                raise RuntimeError("SGLANG_PEAR_TREE: the draft step built no tree.")
+        if self._lattice_dump is not None:
+            self._lattice_dump.record(
+                batch=batch,
+                lattice=(
+                    self._draft_sampler.lattice_out
+                    if self._draft_sampler is not None and draft_out.can_run_graph
+                    else self._eager_lattice
+                ),
+                bs=bs,
+                prefix_lens=prefix_lens,
+                anchors=block_ids[:, 0],
+            )
+
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
             GrammarTree.from_linear_chain(draft_tokens) if batch.has_grammar else None
@@ -2821,14 +3133,40 @@ class DFlashWorkerV2(BaseSpecWorker):
         custom_mask = None
 
         verify_input_ids = draft_tokens.reshape(-1)
-        verify_input = DFlashVerifyInput(
-            draft_token=verify_input_ids,
-            positions=positions,
-            draft_token_num=int(self.block_size),
-            custom_mask=custom_mask,
-            capture_hidden_mode=CaptureHiddenMode.FULL,
-            kv_loc_plan=kv_loc_plan,
-        )
+        tree_pack = None
+        if tree_step is not None and self._tree_packer is not None:
+            # SGLANG_PEAR_VERIFY_BUDGET: the verify graph runs only the batch's best nodes.
+            bs_graph = self._tree_graph_bs(batch, bs)
+            if bs_graph is not None and self._tree_packer.active(bs_graph):
+                tree_pack = _pvb.TreePack.build(
+                    scores=tree_step["score"],
+                    bs_graph=bs_graph,
+                    rows=self._tree_packer.rows(bs_graph),
+                )
+        if tree_step is not None:
+            # A node sits at seq_len + depth and attends to its ancestors.
+            verify_input = DFlashVerifyInput(
+                draft_token=verify_input_ids,
+                positions=(prefix_lens.view(bs, 1) + tree_step["depth"]).reshape(-1),
+                draft_token_num=int(self.block_size),
+                topk=2,
+                custom_mask=None,
+                capture_hidden_mode=CaptureHiddenMode.FULL,
+                kv_loc_plan=kv_loc_plan,
+                retrieve_next_token=tree_step["next_token"],
+                retrieve_next_sibling=tree_step["next_sibling"],
+                tree_mask=tree_step["mask"],
+                tree_pack=tree_pack,
+            )
+        else:
+            verify_input = DFlashVerifyInput(
+                draft_token=verify_input_ids,
+                positions=positions,
+                draft_token_num=int(self.block_size),
+                custom_mask=custom_mask,
+                capture_hidden_mode=CaptureHiddenMode.FULL,
+                kv_loc_plan=kv_loc_plan,
+            )
 
         batch.out_cache_loc = verify_out_cache_loc
         sampling_info = batch.sampling_info
@@ -2847,13 +3185,21 @@ class DFlashWorkerV2(BaseSpecWorker):
             batch.seq_lens_cpu = draft_input.nxt_kv_lens_cpu
             batch.seq_lens_sum = int(draft_input.nxt_kv_lens_sum)
 
-        verify_forward_batch, _ = verify_input.prepare_for_verify(
+        verify_forward_batch, verify_in_graph = verify_input.prepare_for_verify(
             batch,
             self.target_worker,
             defer_metadata_init=get_parallel().attn_dp_enabled,
         )
         batch.seq_lens_cpu = seq_lens_cpu_backup
         batch.seq_lens_sum = seq_lens_sum_backup
+        if tree_pack is not None:
+            if verify_in_graph:
+                # The graph's packing hook reads the live rows from its static buffers.
+                self._tree_packer.stage(tree_pack)
+            else:
+                # An eager verify runs every node.
+                tree_pack = None
+                verify_input.tree_pack = None
 
         # Idle-DP guard: an idle rank's eager verify contributes raw scheduler
         # counts while a graph-replaying rank assumes the padded bucket, so
@@ -2896,6 +3242,17 @@ class DFlashWorkerV2(BaseSpecWorker):
                 logits_output.next_token_logits = target_lp.finish_deferred_gather(
                     logits_output.next_token_logits
                 )
+        verify_logits = logits_output.next_token_logits
+        if (
+            verify_logits is not None
+            and verify_logits.dtype != torch.float32
+            and tree_step is None
+        ):
+            # SGLANG_PEAR_VERIFY_LOGITS_BF16: the chain accept, its logit adjustments and
+            # logprobs read the exact fp32 widening of the bf16 verify logits. The tree
+            # accept reads them as they are (its argmax and its fp32 softmax promote them);
+            # its logprobs widen the accepted path's rows only, after the accept.
+            logits_output.next_token_logits = verify_logits.float()
 
         grammar_mask = None
         if batch.has_grammar:
@@ -2907,7 +3264,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                 barrier=grammar_barrier,
             )
 
-        if sampling_info is not None and target_predict is None:
+        if sampling_info is not None and target_predict is None and tree_step is None:
+            # A tree batch carries none of these adjustments (_check_tree_batch), and its
+            # rows may be packed (SGLANG_PEAR_VERIFY_BUDGET).
             apply_dflash_verify_logits_adjustments(
                 next_token_logits=logits_output.next_token_logits,
                 sampling_info=sampling_info,
@@ -2919,21 +3278,81 @@ class DFlashWorkerV2(BaseSpecWorker):
             grammar_mask.apply(logits_output.next_token_logits)
 
         candidates = draft_tokens
-        (
-            accept_len,
-            commit_lens,
-            bonus,
-            out_tokens,
-            new_seq_lens,
-        ) = self._accept_block(
-            candidates=candidates,
-            next_token_logits=logits_output.next_token_logits,
-            sampling_info=sampling_info,
-            draft_input=draft_input,
-            prefix_lens=prefix_lens,
-            bs=bs,
-            target_predict=target_predict,
-        )
+        tree_acc = None
+        if tree_step is not None:
+            # Draw the target's token after every node, keep the longest root path whose
+            # tokens match their parents' draws, and move its K/V to its positions' slots.
+            pred = self._tree_predictions(
+                batch=batch,
+                logits=logits_output.next_token_logits,
+                target_predict=target_predict,
+                prefix_lens=prefix_lens,
+                depth=tree_step["depth"],
+                draft_input=draft_input,
+                bs=bs,
+                pack=tree_pack,
+            )
+            tree_acc = self._tree_accept_buffers(bs)
+            _ptree.tree_accept(
+                tokens=(
+                    _pvb.mask_pruned(candidates, tree_pack.counts)
+                    if tree_pack is not None
+                    else candidates
+                ),
+                parents=tree_step["parents"],
+                pred=pred,
+                prefix_lens=prefix_lens,
+                out=tree_acc,
+            )
+            accept_len = tree_acc["accept_len"]
+            commit_lens = tree_acc["commit_lens"]
+            bonus = tree_acc["bonus"]
+            out_tokens = tree_acc["out_tokens"]
+            new_seq_lens = tree_acc["new_seq_lens"]
+            if self._tree_kv is None:
+                self._tree_kv = _ptree.PathKVCommitter(
+                    self.model_runner.token_to_kv_pool
+                )
+            self._tree_kv.commit(
+                kv_loc_plan.write_physical.view(bs, int(self.block_size)),
+                tree_acc["path"],
+                accept_len,
+            )
+            path_rows = _ptree.path_rows(tree_acc["path"])
+            # Output row of each accepted path node, in depth order (dense or packed rows).
+            if tree_pack is not None:
+                flat_rows = tree_pack.packed_rows(path_rows).reshape(-1)
+            else:
+                flat_rows = (
+                    path_rows
+                    + torch.arange(bs, device=device).view(bs, 1) * block_size
+                ).reshape(-1)
+            if logits_output.next_token_logits is not None and (
+                batch.return_logprob
+                or getattr(sampling_info, "sampling_mask_batch_indices", None) is not None
+            ):
+                # Logprobs and sampling masks read the rows of the accepted path in depth
+                # order, widened to fp32; without them the rows are left as they are (no
+                # [rows, vocab] copy).
+                logits_output.next_token_logits = (
+                    logits_output.next_token_logits.index_select(0, flat_rows).float()
+                )
+        else:
+            (
+                accept_len,
+                commit_lens,
+                bonus,
+                out_tokens,
+                new_seq_lens,
+            ) = self._accept_block(
+                candidates=candidates,
+                next_token_logits=logits_output.next_token_logits,
+                sampling_info=sampling_info,
+                draft_input=draft_input,
+                prefix_lens=prefix_lens,
+                bs=bs,
+                target_predict=target_predict,
+            )
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,
@@ -2965,6 +3384,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 seq_lens_pre_verify=seq_lens_pre_verify,
                 seq_lens_post_verify=new_seq_lens,
                 commit_lens=commit_lens,
+                tree_acc=tree_acc,
             )
 
         if new_seq_lens is None:
@@ -2978,7 +3398,13 @@ class DFlashWorkerV2(BaseSpecWorker):
             raise RuntimeError(
                 "DFLASH verify requires target hidden states, but got None."
             )
-        hidden = hidden.view(bs, int(self.block_size), -1)
+        if tree_acc is not None:
+            # The accepted path's rows, in depth order: row d goes to position seq_len + d.
+            hidden = hidden.index_select(0, flat_rows).view(
+                bs, int(self.block_size), -1
+            )
+        else:
+            hidden = hidden.view(bs, int(self.block_size), -1)
 
         # Consume in this step: every decode graph size shares one aux output,
         # which the next target forward overwrites (resolve_aux_hidden_states_width).

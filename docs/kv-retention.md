@@ -5,18 +5,22 @@ plus a little more. Plain LRU eviction treats that context like any other cache 
 evicts it during the pause. KV retention lets the router tell the engines which context agents
 still need, so the engines evict unreferenced KV first.
 
-The engine takes retention on a FULL-only or FULL+SWA cache tree. The symmetric preset turns it on
+The engine takes retention on a FULL-only, FULL+SWA or PEAR FULL+MAMBA cache tree. The symmetric preset turns it on
 for models with a FULL-only tree (GLM-5.2, Kimi-K2.6) and for DeepSeek-V4 (FULL+SWA). Another model
-with sliding-window layers needs `--enable-kv-session-retention` on its engines, and a model with a
-Mamba state runs without retention.
+with sliding-window layers needs `--enable-kv-session-retention` on its engines. PEAR also needs
+that flag and `SGLANG_PEAR_GDN_CACHE=1`. For late decode placement, use import policy `retain`
+so the selected decode worker writes its imported pages and checkpoints through to host memory.
 
 ## Use it
 
-Retention is on by default: engines in symmetric mode turn on `--enable-kv-session-retention` with
-a write-through host tier, and `--policy symmetric_pd` turns on
-`--symmetric-pd-kv-session-retention`. Under late D the engine also turns on
-`SGLANG_KV_SESSION_ADMIT_TAG`, so the chosen D counts the branch. An engine without
-retention ignores the router's session tags.
+For the PEAR Modal launcher, set `kv_session_retention` to `true` in the plan or phase.
+The launcher enables retention on the router and workers, selects the `retain` import policy
+and configures the replay client to end each branch. A phase setting takes precedence over the plan.
+
+For the other models enabled by the symmetric preset, engines enable `--enable-kv-session-retention`
+with a write-through host tier, and `--policy symmetric_pd` enables `--symmetric-pd-kv-session-retention`
+on the router. With late decode placement the engine also enables `SGLANG_KV_SESSION_ADMIT_TAG`,
+so the selected decode worker records the branch. An engine with retention disabled ignores session tags.
 
 Clients tag every request with `x-agent-context` and end each branch with
 `POST /kv_sessions/end` (below).
@@ -39,6 +43,13 @@ On a FULL+SWA tree the host keeps sliding-window (SWA) copies in a pool of their
 session resumes only from the window that ends its context. Pressure on that pool frees SWA copies
 in the same order, with one more rule: the windows that live sessions resume from go last. A
 session counts as ready on a worker once that window is on the host with the FULL copy.
+
+For PEAR, a worker can resume at a page boundary once the host holds the KV pages from the
+root through that boundary and the GDN state for that exact boundary. A later checkpoint
+cannot restore an earlier token. The worker keeps the state at a referenced input boundary
+and at the branch's latest cached endpoint while pruning older intermediate states. Several
+branches can share a checkpoint. Releasing the last reference makes an intermediate state
+eligible for ordinary pruning. Both host KV and GDN slot pressure use the session order.
 
 Each eviction call ranks every host candidate. `SGLANG_KV_SESSION_HOST_EVICT_MIN_FRACTION` (default
 0) makes a call free at least that fraction of the host pool, so that a large host tier is ranked

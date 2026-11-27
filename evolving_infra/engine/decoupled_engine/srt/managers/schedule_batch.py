@@ -108,6 +108,7 @@ from decoupled_engine.srt.managers.scheduler_components.new_token_ratio_tracker 
 )
 from decoupled_engine.srt.managers.scheduler_components.phase_timers import timed_phase
 from decoupled_engine.srt.mem_cache.allocation import alloc_for_decode, alloc_for_extend
+from decoupled_engine.srt.mem_cache.unified_cache import pear_gdn_policy
 from decoupled_engine.srt.mem_cache.allocation_sizing import get_alloc_reserve_per_decode
 from decoupled_engine.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from decoupled_engine.srt.mem_cache.base_prefix_cache import (
@@ -117,6 +118,8 @@ from decoupled_engine.srt.mem_cache.base_prefix_cache import (
 )
 from decoupled_engine.srt.mem_cache.common import (
     RetractionBackup,
+    _skips_unfinished_insert,
+    _write_through_ctx,
     backup_kv_cache,
     evict_from_tree_cache,
     match_kv_cache,
@@ -3471,6 +3474,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         prefix_len = req.prefix_len
         seq_end = req.extend_end
+        if pear_gdn_policy.enabled() and not get_parallel().dcp_enabled:
+            return self._pear_gdn_req_prepare_for_extend(
+                req, checkpoint_grid, cache_chunk_size, _force_track_h
+            )
         if get_parallel().dcp_enabled:
             # DCP widens radix pages beyond scheduler chunk boundaries. Pick an
             # absolute page depth only when the kernel produced an h snapshot.
@@ -3542,6 +3549,78 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             track_position=track_position,
             track_seqlen=mamba_track_seqlen,
         )
+
+    def _pear_gdn_req_prepare_for_extend(
+        self,
+        req: Req,
+        checkpoint_grid: int,
+        cache_chunk_size: int,
+        force_track_h,
+    ) -> _MambaRadixCacheV2TrackEntry:
+        """PEAR GDN cache rule 1 for one extend: which state this forward keeps.
+
+        A chunk that ends the prompt keeps its tail, the last page boundary of
+        the prompt. Any other chunk keeps the last checkpoint position (a
+        multiple of 8,192) inside it, and nothing when it holds none. The
+        scheduler cuts chunks at checkpoint positions, so a checkpoint is the
+        chunk's last token and its state is the forward's final state; a tail
+        inside the chunk comes from the kernel's fp32 snapshot.
+        """
+        prefix_len = req.prefix_len
+        seq_end = req.extend_end
+        is_last_chunk = seq_end >= len(req.full_untruncated_fill_ids)
+        if is_last_chunk:
+            target = seq_end // checkpoint_grid * checkpoint_grid
+            if target <= prefix_len:
+                target = None
+        else:
+            target = pear_gdn_policy.last_checkpoint_in(prefix_len, seq_end)
+            if target is not None and target % checkpoint_grid:
+                target = None
+        if target is not None and (target - prefix_len) % cache_chunk_size:
+            # The kernel snapshots only on its chunk grid from the extend start.
+            target = None
+        track_position = req.kv.mamba_next_track_idx
+        if target is None:
+            return _MambaRadixCacheV2TrackEntry(
+                track_mask=False, track_position=track_position, track_seqlen=-1
+            )
+        # The last position reads the forward's final state; an earlier one
+        # reads the snapshot of the chunk that starts there (see force_track_h).
+        track_seqlen = seq_end if target == seq_end else force_track_h(target)
+        req.kv.mamba_last_track_idx = req.kv.mamba_next_track_idx
+        if not get_exec().mamba.enable_mamba_extra_buffer_lazy:
+            req.kv.mamba_next_track_idx = (
+                self.req_to_token_pool.get_mamba_ping_pong_other_idx(
+                    req.kv.mamba_next_track_idx
+                )
+            )
+        req.kv.mamba_last_track_seqlen = target
+        return _MambaRadixCacheV2TrackEntry(
+            track_mask=True, track_position=track_position, track_seqlen=track_seqlen
+        )
+
+    def _pear_gdn_insert_decode_checkpoints(self) -> None:
+        """PEAR GDN cache rule 1 while decoding: a request whose latest tracked
+        state lies on a checkpoint position inserts it, with the KV before it,
+        as soon as the state is known (its forward's result was processed)."""
+        for req in self.reqs:
+            position = req.kv.mamba_last_track_seqlen
+            if (
+                position is None
+                or req.finished()
+                or req.kv.mamba_ping_pong_track_buffer is None
+                or not pear_gdn_policy.is_checkpoint(position)
+                or position <= req.kv.cache_protected_len
+                or position > req.kv.kv_committed_len
+            ):
+                continue
+            if _skips_unfinished_insert(req):
+                # content_only decode radix: unfinished inserts stay off.
+                continue
+            req.refresh_fill_ids()
+            with _write_through_ctx(req, self.tree_cache):
+                self.tree_cache.checkpoint(req, up_to=position)
 
     def _collect_deferred_mamba_cow_and_clear(self, reqs):
         """Collect deferred COW/clear info from requests."""
@@ -4060,6 +4139,14 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.forward_mode = ForwardMode.DECODE
         self.mamba_track_seqlens_cpu = None
         self.mamba_prefill_track_mask_cpu = None
+        if (
+            pear_gdn_policy.enabled()
+            and get_exec().mamba.enable_mamba_extra_buffer
+            and not get_exec().mamba.enable_mamba_extra_buffer_lazy
+            and self.tree_cache is not None
+            and self.tree_cache.supports_mamba()
+        ):
+            self._pear_gdn_insert_decode_checkpoints()
         # Decode embeds the last output token via embed_tokens; clear the stale
         # prefill-time tensors so they don't leak into ForwardBatch.
         self.input_embeds = None

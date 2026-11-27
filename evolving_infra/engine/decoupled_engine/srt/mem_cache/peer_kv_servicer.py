@@ -84,6 +84,10 @@ _DELTA_STORE_SWA = 4
 _DELTA_STORE_RANGE = 5
 _DELTA_REMOVE_RANGE = 6
 _DELTA_REMOVE_SWA_RANGE = 7
+# A node's recurrent (Mamba/GDN) state at its end page became host-backed /
+# was withdrawn (push_mamba_store / push_mamba_removed).
+_DELTA_MAMBA_STORE = 8
+_DELTA_MAMBA_REMOVE = 9
 
 _LEASE_TTL_DEFAULT_MS = 30_000
 _LEASE_TTL_MAX_MS = 60_000
@@ -173,6 +177,7 @@ class _Lease:
         "swa_idx",
         "trace_metadata",
         "lookup_tick",
+        "mamba_idx",
     )
 
     def __init__(
@@ -194,6 +199,8 @@ class _Lease:
         # page i; swa_idx = [(page index, slots), ...] for the trailing window.
         self.kv_idx = kv_idx
         self.swa_idx = swa_idx
+        # Recurrent-state host slots held by this lease (exact endpoints).
+        self.mamba_idx: List[int] = []
         self.trace_metadata = dict(trace_metadata or {})
 
 
@@ -719,18 +726,22 @@ class PeerKVServicer:
                 self._pool_plan.append((name, entry.host_pool, False, has_bytes))
             elif anchor.name == PoolName.SWA:
                 self._pool_plan.append((name, entry.host_pool, True, has_bytes))
+            elif entry.name == PoolName.MAMBA and has_bytes:
+                pass  # served at exact endpoints (_init_mamba_serving)
             else:
-                # Pools anchored elsewhere (mamba/draft/...) are not served.
+                # Pools anchored elsewhere (draft/...) are not served.
                 if has_bytes:
                     logger.info(
                         "PeerKVServicer: host pool %s (anchor %s) is not served",
                         name,
                         anchor.name,
                     )
+        self._init_mamba_serving(host_pool_group)
         logger.info(
             "PeerKVServicer: serving %s; anchors %s; kv reserve %d pages, swa reserve %s; "
             "swa trailing pages %d; expiry cooling %.1fs; verify_checksums=%s",
-            [p[0] for p in self._pool_plan],
+            [p[0] for p in self._pool_plan]
+            + ([self._mamba_name] if self._mamba_pool is not None else []),
             sorted(anchor_names),
             self._kv_anchor.slot_allocator.reserve_pages,
             (
@@ -833,6 +844,148 @@ class PeerKVServicer:
             raise RuntimeError(
                 f"PeerKVServicer failed to listen on port {bind_port}"
             ) from self._startup_error
+
+    # ------------------------------------------------------------------
+    # Recurrent (Mamba/GDN) state at exact endpoints
+    # ------------------------------------------------------------------
+
+    def _init_mamba_serving(self, host_pool_group: Any) -> None:
+        """Serve the recurrent state of a hybrid Mamba/GDN model with its KV.
+
+        One host slot holds the state at the end of one tree node, so it is
+        valid only at that node's last page: an exact-endpoint LOOKUP
+        (PoolHitPolicy.TRAILING_PAGES, one trailing page) gets the slot of
+        its endpoint page, or a shorter endpoint whose page has one. The tree
+        publishes a node's slot with push_mamba_store and withdraws it with
+        push_mamba_removed before freeing it; the KV pages of the same key
+        can stay served after the state is withdrawn. MambaPoolHost's free is
+        wrapped (_mamba_free): a freed slot's generation moves, so a
+        publication not yet withdrawn in the shadow can never serve a reused
+        slot, and a slot a lease holds goes back to the pool only when the
+        lease lets go of it (_mamba_unpin)."""
+        from decoupled_engine.srt.mem_cache.hicache_storage import PoolName
+
+        self._mamba_pool = None
+        self._mamba_name = str(PoolName.MAMBA)
+        self._mamba_shadow: Dict[str, Tuple[int, int]] = {}
+        self._mamba_gen: Dict[int, int] = {}
+        self._mamba_pins: Dict[int, int] = {}
+        self._mamba_parked: set = set()
+        self._mamba_cooling: deque = deque()
+        entry = getattr(host_pool_group, "entry_map", {}).get(PoolName.MAMBA)
+        if entry is None or not _pool_backing_buffers(entry.host_pool):
+            return
+        pool = entry.host_pool
+        if not hasattr(pool, "get_page_buffer_meta") or not hasattr(pool, "lock"):
+            logger.info("PeerKVServicer: Mamba host pool %s is not served", type(pool).__name__)
+            return
+        self._mamba_pool = pool
+        self._mamba_free_orig = pool.free
+        self._mamba_clear_orig = pool.clear
+        pool.free = self._mamba_free
+        pool.clear = self._mamba_clear
+
+    def _mamba_clear(self) -> None:
+        """MambaPoolHost.clear (a flush puts every slot back in the free list):
+        every published slot becomes stale and no held slot is freed again
+        when its lease ends."""
+        pool = self._mamba_pool
+        with pool.lock:
+            for slot in list(self._mamba_gen):
+                self._mamba_gen[slot] += 1
+            self._mamba_parked.clear()
+            self._mamba_clear_orig()
+
+    def _mamba_free(self, indices: Any) -> int:
+        """MambaPoolHost.free as the servicer sees it (see _init_mamba_serving)."""
+        pool = self._mamba_pool
+        flat = indices.reshape(-1)
+        slots = [int(x) for x in flat.tolist()]
+        if not slots:
+            return 0
+        with pool.lock:
+            keep = []
+            for slot in slots:
+                self._mamba_gen[slot] = self._mamba_gen.get(slot, 0) + 1
+                if self._mamba_pins.get(slot):
+                    self._mamba_parked.add(slot)
+                else:
+                    keep.append(slot)
+            if keep:
+                self._mamba_free_orig(torch.tensor(keep, dtype=flat.dtype))
+        return len(slots)
+
+    def push_mamba_store(self, key: str, host_value: Any) -> None:
+        """The recurrent state at the end page ``key`` of a node became
+        host-backed (D2H ack or prefetch commit) in host slot ``host_value``."""
+        if self._mamba_pool is None or host_value is None or host_value.numel() != 1:
+            return
+        slot = int(host_value.reshape(-1)[0])
+        with self._mamba_pool.lock:
+            generation = self._mamba_gen.get(slot, 0)
+        self._deltas.put((_DELTA_MAMBA_STORE, (key, slot, generation)))
+
+    def push_mamba_removed(self, key: str) -> None:
+        """The state published for ``key`` is withdrawn (its slot is about to
+        be freed); the KV pages of ``key`` keep their own publication."""
+        if self._mamba_pool is None:
+            return
+        self._deltas.put((_DELTA_MAMBA_REMOVE, key))
+
+    def _mamba_pin_endpoint(self, key: str) -> Tuple[Optional[int], Optional[list]]:
+        """Pin the state slot published for the endpoint page ``key``: (slot,
+        its byte segments), or (None, None) when no live state is published."""
+        entry = self._mamba_shadow.get(key)
+        if entry is None:
+            return None, None
+        slot, generation = entry
+        pool = self._mamba_pool
+        with pool.lock:
+            if self._mamba_gen.get(slot, 0) != generation:
+                return None, None  # freed (and maybe reused) since it was published
+            self._mamba_pins[slot] = self._mamba_pins.get(slot, 0) + 1
+        try:
+            ptrs, lens = pool.get_page_buffer_meta(torch.tensor([slot], dtype=torch.int64))
+            segments = [[int(p), int(n)] for p, n in zip(ptrs, lens)]
+            if not segments or any(p <= 0 or n <= 0 for p, n in segments):
+                raise ValueError("invalid Mamba state segments")
+        except Exception:
+            self._mamba_unpin([slot])
+            raise
+        return slot, segments
+
+    def _mamba_unpin(self, slots: Sequence[int], cool_s: float = 0.0) -> None:
+        """Release lease holds on state slots; a slot freed while held goes
+        back to the pool now (after ``cool_s`` for an expired lease, whose
+        read may still be in flight)."""
+        if not slots or self._mamba_pool is None:
+            return
+        if cool_s > 0:
+            self._mamba_cooling.append((time.monotonic() + cool_s, list(slots)))
+            return
+        pool = self._mamba_pool
+        try:
+            with pool.lock:
+                release = []
+                for slot in slots:
+                    held = self._mamba_pins.get(slot, 0) - 1
+                    if held > 0:
+                        self._mamba_pins[slot] = held
+                        continue
+                    self._mamba_pins.pop(slot, None)
+                    if slot in self._mamba_parked:
+                        self._mamba_parked.discard(slot)
+                        release.append(slot)
+                if release:
+                    self._mamba_free_orig(torch.tensor(release, dtype=torch.int64))
+        except Exception:
+            self._pin_leaks += 1
+            logger.exception("PeerKVServicer: Mamba unpin failed (pin leak)")
+
+    def _mamba_drain_cooling(self, now_mono: float) -> None:
+        while self._mamba_cooling and self._mamba_cooling[0][0] <= now_mono:
+            _, slots = self._mamba_cooling.popleft()
+            self._mamba_unpin(slots)
 
     def _install_poison_hooks(self) -> None:
         """Debug detector (SGLANG_PEER_KV_POISON_ON_RELEASE): overwrite the
@@ -1449,6 +1602,7 @@ class PeerKVServicer:
                 continue
             with pool.lock:
                 pool.slot_allocator.drain_cooling(now_mono)
+        self._mamba_drain_cooling(now_mono)
 
     def _handle_message(self, msg: Dict[str, Any]) -> Dict[str, Any]:
         op = msg["op"]
@@ -2087,6 +2241,7 @@ class PeerKVServicer:
             ]
             pinned_kv = []
             pinned_swa = []
+            pinned_mamba: List[int] = []
             lease_id = ""
             try:
                 count = self._pin_entries(
@@ -2207,6 +2362,20 @@ class PeerKVServicer:
                             for segments in tail_pools[name]
                             for _, n in segments
                         )
+                    mamba_segments = None
+                    if self._mamba_pool is not None:
+                        # The recurrent state is valid only at its node's end:
+                        # this endpoint needs the state published for its page.
+                        slot, mamba_segments = self._mamba_pin_endpoint(
+                            hashes[endpoint - 1]
+                        )
+                        if slot is None:
+                            refused = "no_mamba_endpoint"
+                            self._unpin([], pinned_swa, cool_s=0.0)
+                            pinned_swa = []
+                            continue
+                        pinned_mamba = [slot]
+                        tail_bytes += sum(n for _, n in mamba_segments)
                     total_bytes = prefix_bytes[endpoint] + tail_bytes
                     with self._lease_mutex:
                         over_budget = (
@@ -2217,6 +2386,8 @@ class PeerKVServicer:
                         refused = "budget"
                         self._unpin([], pinned_swa, cool_s=0.0)
                         pinned_swa = []
+                        self._mamba_unpin(pinned_mamba)
+                        pinned_mamba = []
                         continue
                     if self._past_deadline(msg):
                         # F5: as in _handle_lookup; the finally block gives
@@ -2233,11 +2404,15 @@ class PeerKVServicer:
                         )
                         for name, pages in full_pools.items()
                     }
+                    if mamba_segments is not None:
+                        pools[self._mamba_name] = [None] * (endpoint - 1) + [
+                            mamba_segments
+                        ]
                     self._unpin(pinned_kv[endpoint:], [], cool_s=0.0)
                     pinned_kv = pinned_kv[:endpoint]
                     lease_id = uuid.uuid4().hex
                     with self._lease_mutex:
-                        self._leases[lease_id] = _Lease(
+                        lease = _Lease(
                             tuple(hashes[:endpoint]),
                             time.monotonic() + ttl_ms / 1e3,
                             total_bytes,
@@ -2246,9 +2421,11 @@ class PeerKVServicer:
                             trace_metadata={**trace_metadata, "exact_endpoint": True},
                             lookup_tick=lookup_tick,
                         )
+                        lease.mamba_idx = pinned_mamba
+                        self._leases[lease_id] = lease
                         self._leased_bytes_total += total_bytes
                     # Ownership of all pins transfers to the lease here.
-                    pinned_kv, pinned_swa = [], []
+                    pinned_kv, pinned_swa, pinned_mamba = [], [], []
                     self._drain_deltas()
                     unchanged = all(
                         self._shadow.get(hashes[i]) is source_entries[i]
@@ -2275,6 +2452,7 @@ class PeerKVServicer:
                 if lease_id:
                     self._release_lease(lease_id, reason="release")
                 self._unpin(pinned_kv, pinned_swa, cool_s=0.0)
+                self._mamba_unpin(pinned_mamba)
         return reply()
 
     def _serves_swa_ranges(self) -> bool:
@@ -2669,10 +2847,15 @@ class PeerKVServicer:
             lease.kv_idx = lease.kv_idx[:keep]
             drop_swa = [(i, t) for i, t in lease.swa_idx if i >= keep]
             lease.swa_idx = [(i, t) for i, t in lease.swa_idx if i < keep]
+            # A state slot is valid only at the old endpoint.
+            drop_mamba = lease.mamba_idx if keep < len(lease.hashes) else []
+            if drop_mamba:
+                lease.mamba_idx = []
             lease.hashes = lease.hashes[:keep]
             if keep == 0:
                 del self._leases[lease_id]
         self._unpin(drop_kv, drop_swa, cool_s=0.0)
+        self._mamba_unpin(drop_mamba)
 
     def _release_lease(
         self,
@@ -2690,6 +2873,7 @@ class PeerKVServicer:
             leased_bytes = self._leased_bytes_total
         # RELEASE is sent strictly after the reader's reads completed: no cooling.
         self._unpin(lease.kv_idx, lease.swa_idx, cool_s=0.0)
+        self._mamba_unpin(lease.mamba_idx)
         if (
             (complete or after_commit)
             and self._demote_outbox is not None
@@ -2909,6 +3093,7 @@ class PeerKVServicer:
             # may still be in flight — keep the pages out of the free list for
             # one cooling window (>= the transfer engine slice timeout).
             self._unpin(lease.kv_idx, lease.swa_idx, cool_s=self._expiry_cooling_s)
+            self._mamba_unpin(lease.mamba_idx, cool_s=self._expiry_cooling_s)
             self._trace(
                 PeerLookupTraceRecord(
                     op="expire",
@@ -2931,6 +3116,13 @@ class PeerKVServicer:
                 kind, payload = self._deltas.get_nowait()
             except Empty:
                 return removed
+            if kind == _DELTA_MAMBA_STORE:
+                key, slot, generation = payload
+                self._mamba_shadow[key] = (slot, generation)
+                continue
+            if kind == _DELTA_MAMBA_REMOVE:
+                self._mamba_shadow.pop(payload, None)
+                continue
             if kind >= _DELTA_STORE_RANGE:
                 kind, payload = self._expand_range_delta(kind, payload)
             if kind == _DELTA_STORE:
@@ -2978,6 +3170,7 @@ class PeerKVServicer:
             elif kind == _DELTA_CLEAR:
                 removed.update(self._shadow.keys())
                 self._shadow.clear()
+                self._mamba_shadow.clear()
 
     def _trace(self, record: PeerLookupTraceRecord) -> None:
         if self._trace_file is not None:

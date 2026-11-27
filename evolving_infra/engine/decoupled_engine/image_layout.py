@@ -7,6 +7,10 @@ model; importing it as ``decoupled_engine.image_layout`` runs the package
 The input is the original token sequence (one placeholder per image), image dimensions,
 and a SHA256 of each uploaded file. It produces the expanded prompt and the
 pad IDs used by the worker's prefix cache. Image pixels remain at the worker.
+
+Layouts: DeepSeek-V4 Vision (no ``layout_type``), Kimi K2.5/K2.6 and GLM-5.2-Vision
+(``kimi_k25``), and Qwen3.5 (``qwen3_5``: Qwen2-VL resizing, one image token per
+``merge_size`` x ``merge_size`` block of ``patch_size`` patches).
 """
 
 import base64
@@ -38,6 +42,21 @@ _KIMI_CONFIG_FIELDS = (
     "image_mean",
     "image_std",
 )
+QWEN_LAYOUT_TYPE = "qwen3_5"
+_QWEN_MODEL_TYPES = ("qwen3_5", "qwen3_5_moe")
+_QWEN_CONFIG_FIELDS = (
+    "layout_type",
+    "image_token_id",
+    "patch_size",
+    "merge_size",
+    "temporal_patch_size",
+    "min_pixels",
+    "max_pixels",
+    "image_mean",
+    "image_std",
+)
+# Qwen2-VL smart_resize refuses images whose long side exceeds 200 times the short side.
+QWEN_MAX_ASPECT_RATIO = 200
 
 
 def image_config(config, image_token_id, processor_config=None):
@@ -48,6 +67,8 @@ def image_config(config, image_token_id, processor_config=None):
         if isinstance(config, dict)
         else getattr(config, "model_type", None)
     )
+    if kind in _QWEN_MODEL_TYPES:
+        return _qwen_image_config(config, image_token_id, processor_config)
     # GLM-5.2-Vision runs the same MoonViT tower and merger, with GLM's placeholder.
     if kind in ("kimi_k25", "glm5v"):
         if processor_config is None:
@@ -104,6 +125,194 @@ def image_config(config, image_token_id, processor_config=None):
     if result["vision_max_n_token"] < 8:
         raise ValueError("Image token budget is too small")
     return result
+
+
+def _qwen_image_config(config, image_token_id, processor_config):
+    """Qwen3.5 layout fields: Qwen2-VL image processor settings and the placeholder.
+
+    ``processor_config`` is the checkpoint's image processor settings (its
+    ``processor_config.json`` or its ``image_processor`` entry): ``patch_size``,
+    ``merge_size``, ``temporal_patch_size``, ``size`` (``shortest_edge`` and
+    ``longest_edge`` are the minimum and maximum pixel counts; ``min_pixels`` and
+    ``max_pixels`` override them, as in the processor), ``image_mean`` and
+    ``image_std``. Without it, ``config`` must already be the frozen layout fields.
+    """
+    if processor_config is None:
+        if not isinstance(config, dict) or set(config) != set(_QWEN_CONFIG_FIELDS):
+            raise ValueError(
+                "Qwen3.5 image layout requires the checkpoint processor configuration"
+            )
+        result = dict(config)
+    else:
+        settings = processor_config.get("image_processor", processor_config)
+        size = settings.get("size") or {}
+        result = {
+            "layout_type": QWEN_LAYOUT_TYPE,
+            "image_token_id": image_token_id,
+            "patch_size": settings.get("patch_size"),
+            "merge_size": settings.get("merge_size"),
+            "temporal_patch_size": settings.get("temporal_patch_size"),
+            "min_pixels": (
+                settings["min_pixels"]
+                if settings.get("min_pixels") is not None
+                else size.get("shortest_edge")
+            ),
+            "max_pixels": (
+                settings["max_pixels"]
+                if settings.get("max_pixels") is not None
+                else size.get("longest_edge")
+            ),
+            "image_mean": settings.get("image_mean"),
+            "image_std": settings.get("image_std"),
+        }
+    if result["layout_type"] != QWEN_LAYOUT_TYPE:
+        raise ValueError("Qwen3.5 image layout requires layout_type qwen3_5")
+    if result["image_token_id"] != image_token_id:
+        raise ValueError("Qwen3.5 image placeholder differs from the checkpoint")
+    for key in (
+        "image_token_id",
+        "patch_size",
+        "merge_size",
+        "temporal_patch_size",
+        "min_pixels",
+        "max_pixels",
+    ):
+        if type(result[key]) is not int or result[key] <= 0:
+            raise ValueError(f"Invalid Qwen3.5 image configuration: {key}")
+    if result["min_pixels"] > result["max_pixels"]:
+        raise ValueError("Qwen3.5 image configuration: min_pixels exceeds max_pixels")
+    for key in ("image_mean", "image_std"):
+        values = result[key]
+        if (
+            not isinstance(values, (tuple, list))
+            or len(values) != 3
+            or any(type(v) not in (float, int) or not math.isfinite(v) for v in values)
+            or (key == "image_std" and min(values) <= 0)
+        ):
+            raise ValueError(f"Invalid Qwen3.5 image normalization: {key}")
+        result[key] = list(values)
+    return result
+
+
+def qwen_smart_resize(height, width, config):
+    """Qwen2-VL ``smart_resize`` (transformers 5.19), without Torch or decoded pixels.
+
+    Both sides become multiples of ``patch_size * merge_size`` and the pixel count
+    lands in ``[min_pixels, max_pixels]``, keeping the aspect ratio as closely as
+    possible. Returns ``(resized_height, resized_width)``.
+    """
+    if type(width) is not int or type(height) is not int or min(width, height) <= 0:
+        raise ValueError("Image dimensions must be positive integers")
+    if max(height, width) / min(height, width) > QWEN_MAX_ASPECT_RATIO:
+        raise ValueError(
+            f"Image aspect ratio exceeds {QWEN_MAX_ASPECT_RATIO}, which Qwen3.5 refuses"
+        )
+    factor = config["patch_size"] * config["merge_size"]
+    min_pixels, max_pixels = config["min_pixels"], config["max_pixels"]
+    h_bar = round(height / factor) * factor
+    w_bar = round(width / factor) * factor
+    if h_bar * w_bar > max_pixels:
+        beta = math.sqrt((height * width) / max_pixels)
+        h_bar = max(factor, math.floor(height / beta / factor) * factor)
+        w_bar = max(factor, math.floor(width / beta / factor) * factor)
+    elif h_bar * w_bar < min_pixels:
+        beta = math.sqrt(min_pixels / (height * width))
+        h_bar = math.ceil(height * beta / factor) * factor
+        w_bar = math.ceil(width * beta / factor) * factor
+    return h_bar, w_bar
+
+
+def qwen_image_grid(width, height, config):
+    """Patch grid ``(t, h, w)`` of one image, as the processor's ``image_grid_thw``.
+
+    An image is one frame: the processor repeats it to ``temporal_patch_size``
+    frames, so ``t`` is 1. The image takes ``t * h * w / merge_size**2`` tokens.
+    """
+    resized_height, resized_width = qwen_smart_resize(height, width, config)
+    p = config["patch_size"]
+    return 1, resized_height // p, resized_width // p
+
+
+def qwen_mrope_positions(num_tokens, items, config):
+    """Qwen3.5 M-RoPE positions of an expanded prompt, from its image layout alone.
+
+    ``items`` are the image items of ``expand_image_layout`` (their ``offsets`` and
+    ``image_grid_thw``), so a decode worker without the pixels gets the same
+    positions as the prefill worker. Text tokens advance the temporal, height and
+    width axes together. An image of ``t x h x w`` merged tokens that starts at
+    position ``p`` takes temporal ``p + frame``, height ``p + row`` and width
+    ``p + column``, and the text after it continues at ``p + max(h, w)``.
+
+    Returns the three axes as lists and the decode offset (largest position + 1 -
+    ``num_tokens``), as Qwen3.5's ``get_rope_index`` computes them.
+    """
+    merge = config["merge_size"]
+    temporal, height, width = [], [], []
+    position = cursor = 0
+    for item in sorted(items, key=lambda item: item["offsets"][0][0]):
+        ((start, end),) = item["offsets"]
+        if start < cursor or end >= num_tokens:
+            raise ValueError("Image spans overlap or exceed the prompt")
+        text = start - cursor
+        for axis in (temporal, height, width):
+            axis.extend(range(position, position + text))
+        position += text
+        grid_t, grid_h, grid_w = item["image_grid_thw"]
+        llm_h, llm_w = grid_h // merge, grid_w // merge
+        if grid_t * llm_h * llm_w != end - start + 1:
+            raise ValueError("Image span differs from its grid")
+        columns = range(position, position + llm_w)
+        for frame in range(grid_t):
+            temporal.extend([position + frame] * (llm_h * llm_w))
+            for row in range(llm_h):
+                height.extend([position + row] * llm_w)
+                width.extend(columns)
+        position += max(llm_h, llm_w)
+        cursor = end + 1
+    for axis in (temporal, height, width):
+        axis.extend(range(position, position + num_tokens - cursor))
+    largest = max(max(temporal), max(height), max(width))
+    return (temporal, height, width), largest + 1 - num_tokens
+
+
+def qwen_vision_matmul_flops(vision_config, grid_t, grid_h, grid_w):
+    """Matrix multiply FLOPs of one Qwen3.5 vision tower run on one image or video.
+
+    Counts the patch projection, each block's QKV, output, and two MLP
+    projections, attention within each frame (QK and AV), and the patch
+    merger plus one merger per deepstack layer. Multiply/add count as two
+    operations; normalization, activation, position embedding and softmax are
+    omitted.
+    """
+    if isinstance(vision_config, dict):
+        get = vision_config.get
+    else:
+
+        def get(key, default=None):
+            return getattr(vision_config, key, default)
+
+    dim, intermediate = get("hidden_size"), get("intermediate_size")
+    merge = get("spatial_merge_size")
+    patches = grid_t * grid_h * grid_w
+    frame = grid_h * grid_w
+    merged = dim * merge**2
+    vectors = patches // merge**2
+    patch_projection = (
+        2
+        * patches
+        * get("in_channels", 3)
+        * get("temporal_patch_size")
+        * get("patch_size") ** 2
+        * dim
+    )
+    transformer = get("depth") * (
+        patches * (8 * dim**2 + 4 * dim * intermediate)
+        + 4 * grid_t * frame**2 * dim
+    )
+    mergers = (1 + len(get("deepstack_visual_indexes", None) or ())) * (
+        2 * vectors * (merged**2 + merged * get("out_hidden_size"))
+    )
+    return patch_projection + transformer + mergers
 
 
 def kimi_resize_config(width, height, config):
@@ -312,8 +521,21 @@ def expand_image_layout(input_ids, layout, config):
         ):
             raise ValueError("Invalid uploaded image identity")
         start = len(expanded)
-        resize = None
-        if config.get("layout_type") == "kimi_k25":
+        resize = grid_thw = None
+        if config.get("layout_type") == QWEN_LAYOUT_TYPE:
+            grid_thw = qwen_image_grid(info["width"], info["height"], config)
+            _, vit_h, vit_w = grid_thw
+            merge = config["merge_size"]
+            llm_h, llm_w = vit_h // merge, vit_w // merge
+            count = grid_thw[0] * llm_h * llm_w
+            types, perm = [IMAGE] * count, list(range(count))
+            identity_input = (
+                b"sglang-qwen3_5-image-layout-v1\0"
+                + config_bytes
+                + bytes.fromhex(info["sha256"])
+                + f":{vit_h}:{vit_w}".encode()
+            )
+        elif config.get("layout_type") == "kimi_k25":
             resize = kimi_resize_config(info["width"], info["height"], config)
             p, merge = config["patch_size"], config["merge_kernel_size"]
             vit_h = (resize["new_height"] + resize["pad_height"]) // p
@@ -358,4 +580,6 @@ def expand_image_layout(input_ids, layout, config):
         )
         if resize is not None:
             items[-1].update(resize_config=resize, image_grid_thw=[1, vit_h, vit_w])
+        if grid_thw is not None:
+            items[-1].update(image_grid_thw=list(grid_thw))
     return expanded, cached, items

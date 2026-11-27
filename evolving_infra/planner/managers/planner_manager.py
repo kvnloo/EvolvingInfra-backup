@@ -71,6 +71,7 @@ class PlannerManager:
         self.directory.mkdir(parents=True, exist_ok=True)
         args.save(args.args_path)  # the fit subprocess reads the same arguments
         self.period, self.learning = args.decision_period_secs, args.learning_secs
+        self.replay_dir = os.environ.get("PEAR_PLANNER_REPLAY_DIR")
         self.script = args.sorted_role_script()
         self.scripted = bool(self.script)  # scripted: timed role changes replace decisions for the whole run
         token = Path(args.role_control_token_file).read_text().strip()
@@ -139,6 +140,8 @@ class PlannerManager:
         self.observations.write(json.dumps(row) + "\n")
         if self.start_mono is None:
             self.watch_cold_start(row)
+        if self.replay_dir and self.start_mono is not None and now >= self.start_mono + float(os.environ["PEAR_PLANNER_REPLAY_SECONDS"]):
+            return
         if self.start_mono is not None and row["at"] >= self.learning_end - self.period and not self.scripted:
             self.add_sample(s, row)
         if self.start_mono is not None and now >= self.learning_end and self.controller is None:
@@ -188,6 +191,18 @@ class PlannerManager:
 
     def watch_cold_start(self, row):
         """Journal each closed one-minute slice of the cold start; start learning when it is over."""
+        if self.replay_dir:
+            from evolving_infra.planner.replay_clock import replay_origin
+            origin = replay_origin(self.replay_dir, int(os.environ["PEAR_PLANNER_REPLAY_PROCESSES"]))
+            if origin is None:
+                return
+            self.start_mono = origin["mono_ns"] / 1e9
+            self.learning_end = self.start_mono + self.learning
+            start_wall = origin["ts_ns"] / 1e9
+            save(self.args.learning_start_path, dict(start_wall=start_wall, client_origin=origin))
+            self.journal(dict(event="learning_started", start_wall=start_wall, client_origin=origin,
+                              learning_end_monotonic=self.learning_end))
+            return
         slice_ = self.cold_start.observe(row["at"], row["snapshot"]["completed_workload"])
         if slice_ is not None:
             self.journal(dict(event="cold_start_slice", **slice_))

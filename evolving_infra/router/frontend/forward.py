@@ -278,6 +278,19 @@ def first_data(buf):
     return None
 
 
+def import_failure_abort(data):
+    """Whether a D-leg event (SSE data payload) is the abort of a failed KV import
+    (a message starting with IMPORT_FAILED_ABORT_PREFIX)."""
+    try:
+        value = orjson.loads(data) if data else None
+    except orjson.JSONDecodeError:
+        return False
+    meta = value.get("meta_info") if isinstance(value, dict) else None
+    reason = meta.get("finish_reason") if isinstance(meta, dict) else None
+    message = reason.get("message") if isinstance(reason, dict) and reason.get("type") == "abort" else None
+    return isinstance(message, str) and message.startswith(IMPORT_FAILED_ABORT_PREFIX)
+
+
 def late_d_outcome(data):
     """Classify a late-D candidate's first event (stream) or body (non-stream).
 
@@ -306,6 +319,15 @@ def late_d_outcome(data):
 
 # Bytes of an HTTP 503 answer read for its abort message.
 ENGINE_ABORT_BODY_BYTES = 65536
+# Abort message prefix of a D-leg the engine ended because its KV import failed (late D).
+# Such an abort message goes with the /symmetric_pd/migration query, and the router answers
+# that the D-leg migrates while it has not ended. The engine
+# (decoupled_engine/srt/disaggregation/symmetric/import_queue.py) and the router
+# (evolving_infra/router/core/src/backend/execution.rs) hold the same string; a test in
+# tests/frontend/test_distributed_tokenizer_pd.py checks that the three are equal.
+IMPORT_FAILED_ABORT_PREFIX = "symmetric P/D import failed: "
+# Characters of such an abort message sent to the router.
+MIGRATION_ABORT_MESSAGE_CHARS = 200
 ENGINE_ABORT_MESSAGES = ("aborted by client", "compute-before-allocation aborted")
 
 
@@ -632,7 +654,13 @@ class PDForward:
                     break
         except (aiohttp.ClientError, TimeoutError):
             return idx, "transport", response, b""
-        return idx, late_d_outcome(data) or "winner", response, bytes(head)
+        outcome = late_d_outcome(data)
+        if outcome == "failed" and import_failure_abort(data):
+            # The engine ended this D-leg because its KV import failed. An import starts
+            # only after the prefill admitted this candidate, so it is the request's
+            # D-leg: bind it, and its abort goes to the migration query (chunks).
+            outcome = None
+        return idx, outcome or "winner", response, bytes(head)
 
     def close_candidate(self, idx):
         """Close a loser candidate's response, if open."""
@@ -974,6 +1002,8 @@ class PDForward:
             if kind in ("abort", "error"):
                 error.terminal_response = True
                 error.terminal_leg = leg
+                message = reason.get("message")
+                error.abort_message = message if isinstance(message, str) else None
             raise error
         if require_terminal and kind not in ("length", "stop"):
             raise ProtocolError(502, "PD_INVALID_RESPONSE", f"{leg} has no terminal finish_reason")
@@ -1118,7 +1148,9 @@ class PDForward:
             self.resumable, self.generated = False, []
 
     async def migrated(self, exc):
-        """Whether a decode abort is the Backend moving this D-leg to another worker.
+        """Whether a decode abort is the Backend moving this D-leg to another worker:
+        a drain of its worker, or an engine abort that names a failed KV import
+        (IMPORT_FAILED_ABORT_PREFIX), whose message goes with the query.
 
         Args:
             exc: ProtocolError raised for a terminal decode event.
@@ -1131,10 +1163,16 @@ class PDForward:
                 or self.input_body is None or not self.resumable):
             return False
         url = backend_url(self.plan, "migration")
+        query = {"reservation_id": self.plan.reservation_id}
+        message = getattr(exc, "abort_message", None)
+        if isinstance(message, str) and message.startswith(IMPORT_FAILED_ABORT_PREFIX):
+            # The engine ended the D-leg because its import failed: the router
+            # moves it to a new pair while the D-leg has not ended.
+            query["abort_message"] = message[:MIGRATION_ABORT_MESSAGE_CHARS]
         try:
             async with asyncio.timeout(self.service.config.callback_timeout_seconds):
                 async with self.service.client.post(
-                    url, json={"reservation_id": self.plan.reservation_id},
+                    url, json=query,
                     headers={"Authorization": "Bearer " + self.plan.callback.token},
                     allow_redirects=False,
                 ) as response:

@@ -419,6 +419,15 @@ class FakeReaderPlane:
         self.hub.notify_done(transfer_id)
         self.hub.forget(transfer_id)
 
+    def request_abort(self, transfer_id: int, reason: str) -> None:
+        """As ReaderPlane.request_abort; this reader's READs are instant, so the
+        import ends at once."""
+        self.abort_import(transfer_id, reason)
+
+    def stopping_reason(self, transfer_id: int) -> Optional[str]:
+        """As ReaderPlane.stopping_reason: never, this reader's READs are instant."""
+        return None
+
     def abort_pending(self, mark: ImportMark, reason: str) -> None:
         self._ended.add(mark.transfer_id)
         self.hub.notify_done(mark.transfer_id)

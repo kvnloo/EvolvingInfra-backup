@@ -256,6 +256,25 @@ def test_prepare_only_tokenizes_and_forward_preserves_payload_and_frees_cache():
             },
             422,
         ),
+        *(
+            (
+                {
+                    "generation": {
+                        "sampling_params": {"max_new_tokens": 4},
+                        "stream": True,
+                        **option,
+                    }
+                },
+                422,
+            )
+            for option in (
+                {"return_logprob": 1},
+                {"logprob_start_len": -2},
+                {"logprob_start_len": 1.0},
+                {"top_logprobs_num": -1},
+                {"top_logprobs_num": True},
+            )
+        ),
     ],
 )
 def test_invalid_requests_are_errors_not_silently_changed(change, status):

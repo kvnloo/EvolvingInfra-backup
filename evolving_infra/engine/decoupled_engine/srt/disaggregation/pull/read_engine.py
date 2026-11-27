@@ -18,7 +18,10 @@ import logging
 import threading
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from decoupled_engine.srt.disaggregation.pull.api import ReadNotQuiescentError
+from decoupled_engine.srt.disaggregation.pull.api import (
+    READ_FAILED_QUIESCENT,
+    ReadNotQuiescentError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +96,37 @@ class MooncakeReadEngine:
                 )
             self._registered.add(key)
 
+    @staticmethod
+    def _nonempty(local_ptrs, remote_ptrs, lengths):
+        if any(int(n) == 0 for n in lengths):
+            # Elided (0-row) layers have nothing to read; Mooncake rejects zero-length descriptors.
+            keep = [i for i, n in enumerate(lengths) if int(n) != 0]
+            local_ptrs = [local_ptrs[i] for i in keep]
+            remote_ptrs = [remote_ptrs[i] for i in keep]
+            lengths = [lengths[i] for i in keep]
+        return list(local_ptrs), list(remote_ptrs), list(lengths)
+
+    def batch_read_async(
+        self,
+        session: str,
+        local_ptrs: Sequence[int],
+        remote_ptrs: Sequence[int],
+        lengths: Sequence[int],
+    ) -> Optional[int]:
+        """Submit a READ without waiting (the reader's injected timeouts, tests only).
+        Returns its batch, which fence_quiescent polls and release_fence frees, or None
+        when nothing was submitted."""
+        local_ptrs, remote_ptrs, lengths = self._nonempty(local_ptrs, remote_ptrs, lengths)
+        submit = getattr(getattr(self._te, "engine", None), "batch_transfer_async_read", None)
+        if not lengths or submit is None:
+            return None
+        try:
+            batch = int(submit(session, local_ptrs, remote_ptrs, lengths))
+        except Exception:
+            logger.warning("pull read engine: async READ submit raised", exc_info=True)
+            return None
+        return batch or None  # 0: Mooncake submitted nothing
+
     def batch_read(
         self,
         session: str,
@@ -100,12 +134,7 @@ class MooncakeReadEngine:
         remote_ptrs: Sequence[int],
         lengths: Sequence[int],
     ) -> int:
-        if any(int(n) == 0 for n in lengths):
-            # Elided (0-row) layers have nothing to read; Mooncake rejects zero-length descriptors.
-            keep = [i for i, n in enumerate(lengths) if int(n) != 0]
-            local_ptrs = [local_ptrs[i] for i in keep]
-            remote_ptrs = [remote_ptrs[i] for i in keep]
-            lengths = [lengths[i] for i in keep]
+        local_ptrs, remote_ptrs, lengths = self._nonempty(local_ptrs, remote_ptrs, lengths)
         if not lengths:
             return 0
         # Blocking one-sided READ; called from the importer's transfer thread only.
@@ -117,11 +146,29 @@ class MooncakeReadEngine:
             )
         except Exception as exc:
             raise ReadNotQuiescentError(f"Mooncake READ raised: {exc}") from exc
+        if rc == READ_FAILED_QUIESCENT:
+            # docker/patches/mooncake-sync-read-fence.patch: none of the batch's
+            # transfers still moves data, so the caller may read again or release.
+            return rc
         if rc != 0:
-            # The wrapper exposes no per-descriptor drain/cancel fence on
-            # failure. A negative return must not authorize page recycling.
-            raise ReadNotQuiescentError(f"Mooncake READ failed: rc={rc}")
+            # Any other failure carries no proof that the batch's transfers
+            # stopped. A negative return must not authorize page recycling.
+            # The patched engine keeps a timed-out batch for this thread to take.
+            take = getattr(getattr(self._te, "engine", None), "take_retained_batch", None)
+            fence = (int(take()) or None) if take is not None else None
+            raise ReadNotQuiescentError(f"Mooncake READ failed: rc={rc}", fence=fence)
         return rc
+
+    def fence_quiescent(self, fence: Any) -> bool:
+        """Whether none of the transfers of a retained batch still moves data."""
+        check = getattr(getattr(self._te, "engine", None), "batch_quiescent", None)
+        return bool(check(int(fence))) if check is not None else False
+
+    def release_fence(self, fence: Any) -> None:
+        """Free a retained batch once fence_quiescent said so."""
+        free = getattr(getattr(self._te, "engine", None), "free_retained_batch", None)
+        if free is not None:
+            free(int(fence))
 
 
 class FakeMemory:

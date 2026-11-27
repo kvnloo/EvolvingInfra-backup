@@ -85,10 +85,12 @@ Override the base with `--build-arg BASE_IMAGE=...`.
 | Step | What it does | Why |
 |---|---|---|
 | apt | RDMA tools, protoc, Mooncake build dependencies | router build (protobuf) and the Mooncake rebuild |
-| engine | removes the base's `sglang` / `sgl-router`, then `pip install -e evolving_infra/engine/` | pip keeps every dependency the base already satisfies and adds only what the engine's pins need beyond it |
+| engine dependencies | removes the base's `sglang` / `sgl-router`, then `pip install -e` of `evolving_infra/engine/pyproject.toml` over a stub package | pip keeps every dependency the base already satisfies and adds only what the engine's pins need beyond it |
 | FlashInfer | `flashinfer-cubin` (and `flashinfer-jit-cache` when present) at the resolved FlashInfer version | prebuilt kernels instead of JIT on first use |
-| Mooncake | rebuilds Mooncake `v0.3.13` with `patches/mooncake-rdma-polling-only.patch` and swaps its `engine.so` into the wheel | see below |
+| Mooncake | rebuilds Mooncake `v0.3.13` with `patches/mooncake-rdma-polling-only.patch` and, with `MOONCAKE_USE_EFA=ON` (the default), the AWS EFA transport, and swaps its `engine.so` into the wheel | see below |
+| rdma-core 59 | with `MOONCAKE_USE_EFA=ON`, `libmlx5` of rdma-core `v59.0` in `/opt/rdma-core-pabi59/lib` | see [AWS EFA](#aws-efa) |
 | router | `cargo build --release --locked --bin sgl-router` in `evolving_infra/router/core`, installed as `/usr/local/bin/sgl-router` | toolchain from `evolving_infra/router/core/rust-toolchain.toml`, dependencies from its `Cargo.lock` |
+| engine | the engine's code over the stub, `pip install --no-deps -e evolving_infra/engine/` | the steps above depend only on the dependency pins, the Mooncake patch and the router's source, so a change to the engine's code rebuilds from here |
 | `/opt/indexer-venv` | `ai-dynamo==1.4.0`, then the root package with `[frontend,indexer,planner]` and `fastapi<0.142` | the indexer supervisor starts the pinned `python -m dynamo.indexer` from this venv; FastAPI 0.142 enables OpenTelemetry export at startup and the frontend exits |
 | `/opt/trie-venv` | `benchmarks/trie`, `openai==2.30.0`, `httpx==0.28.1`, `tiktoken`, `pillow`, and the root package (router client SDK) | Trie pins `transformers==4.57.6`, which must not meet the engine's; the client SDK serves `benchmarks/replay` |
 
@@ -102,6 +104,19 @@ channels are created, and a failed epoll registration of the device's async fd i
 instead of an error. Sandboxes such as gVisor (Modal) hand back unusable completion-channel fds and
 refuse epoll on RDMA device fds. Without the variable the patched engine behaves like upstream.
 The rebuilt engine has no Mooncake store, so the wheel's `mooncake.store` import is disabled.
+
+## AWS EFA
+
+AWS GPU nodes (H100 p5, Modal's H100 clusters) expose EFA devices (`rdmap<bus>s0`, four per H100)
+instead of InfiniBand or RoCE NICs. Mooncake's RDMA transport cannot use them; its EFA transport
+(libfabric SRD) can. The image builds Mooncake with `-DUSE_EFA=ON` against the distro
+`libfabric-dev` (headers and the link-time `libfabric.so.1`); on an EFA host the AWS installation in
+`/opt/amazon/efa/lib` provides the runtime libfabric when it comes first on `LD_LIBRARY_PATH`, as on
+Modal. Select the transport with `MOONCAKE_PROTOCOL=efa` and pass the EFA devices of each GPU,
+comma-separated, in the GPU-to-devices JSON of `--disaggregation-ib-device` and
+`--mooncake-ib-device` (and the `ib_device` of the `peer_kv` storage backend);
+`examples/modal/node.py` `nic_map` builds that map by PCI locality. `--build-arg
+MOONCAKE_USE_EFA=OFF` builds the RDMA-only engine.
 
 ## Environment
 

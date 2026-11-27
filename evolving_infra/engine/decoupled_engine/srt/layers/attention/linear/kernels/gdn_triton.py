@@ -3,6 +3,7 @@ import torch
 from decoupled_engine.srt.layers.attention.linear.kernels.kernel_backend import (
     LinearAttnKernelBase,
 )
+from decoupled_engine.srt.mem_cache.unified_cache import pear_gdn_policy
 from decoupled_engine.srt.utils import is_cpu, is_npu, is_xpu
 
 if not is_cpu():
@@ -37,11 +38,23 @@ elif is_xpu():
     )
 
 
+# The CUDA chunk kernel writes the fp32 track snapshot (track_state /
+# track_chunk_idx); the CPU, NPU and XPU chunk kernels do not.
+_CUDA_TRACK_SNAPSHOT = not is_cpu() and not is_npu() and not is_xpu()
+
+
 class TritonGDNKernel(LinearAttnKernelBase):
     """Triton-based kernel for GDN (Gated Delta Network) linear attention."""
 
     supports_packed_decode: bool = not is_cpu() and not is_npu()
     supports_strided_target_verify_qkv: bool = True
+
+    @property
+    def supports_track_state_snapshot(self) -> bool:
+        # Under the PEAR GDN cache rules (SGLANG_PEAR_GDN_CACHE=1) a prefill state
+        # tracked inside an extend comes from the kernel's fp32 running state,
+        # not from the per-chunk states rounded to the activation dtype.
+        return _CUDA_TRACK_SNAPSHOT and pear_gdn_policy.enabled()
 
     def packed_decode(
         self,
@@ -183,6 +196,14 @@ class TritonGDNKernel(LinearAttnKernelBase):
         recurrent_state = ssm_states
         recurrent_state_indices_args = {"initial_state_indices": cache_indices}
         inplace_update_args = {"inplace_update": inplace_update}
+        track_args = {}
+        track_state = kwargs.get("track_state")
+        if track_state is not None:
+            assert _CUDA_TRACK_SNAPSHOT, "only the CUDA chunk kernel writes track_state"
+            track_args = {
+                "track_state": track_state,
+                "track_chunk_idx": kwargs["track_chunk_idx"],
+            }
         if is_cpu():
             if not inplace_update:
                 raise NotImplementedError(
@@ -212,6 +233,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
             use_qk_l2norm_in_kernel=True,
             **recurrent_state_indices_args,
             **inplace_update_args,
+            **track_args,
         )
 
     def target_verify(

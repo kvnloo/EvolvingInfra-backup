@@ -17,6 +17,7 @@ dependencies = [
     "jsonschema>=4.23",
     "numpy",
     "openai>=2.30,<3",
+    "pillow",
     "rich",
     "structlog",
     "transformers==4.57.6",

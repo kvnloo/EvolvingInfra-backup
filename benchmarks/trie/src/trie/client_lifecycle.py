@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import os
@@ -9,6 +10,12 @@ from pathlib import Path
 from typing import Literal
 
 from trie.phased_workload import current_slot
+
+
+# The closed-loop admission slot (a robot or user session) whose workload emits the event.
+current_robot: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "replay_robot", default=None
+)
 
 
 def _sha256(value: str) -> str:
@@ -219,14 +226,23 @@ class ClientLifecycleWriter:
         cycle_id: int,
         event_index: int,
         routing_key: str | None,
+        instance: str | None = None,
     ) -> ClientLifecycleRequest:
+        """The request's identity; its ID is the engine request ID (rid).
+
+        ``instance`` tells apart replays of the same trace and cycle by different client
+        processes (the client passes its copy number and seed), so their request IDs differ.
+        """
         if cycle_id < 0 or event_index < 0:
             raise ValueError("lifecycle cycle_id and event_index must be non-negative")
         slot = current_slot.get()
         if slot is not None:
             trace_id = json.dumps([slot.label, trace_id])
         trace_id_hash = _sha256(trace_id)
-        request_digest = _sha256(f"{trace_id_hash}:{cycle_id}:{event_index}")
+        key = f"{trace_id_hash}:{cycle_id}:{event_index}"
+        if instance is not None:
+            key += f":{instance}"
+        request_digest = _sha256(key)
         return ClientLifecycleRequest(
             experiment_request_id=f"opx_{request_digest}",
             trace_id_hash=trace_id_hash,
@@ -245,6 +261,7 @@ class ClientLifecycleWriter:
         mono_ns: int | None = None,
     ) -> None:
         slot = current_slot.get()
+        robot = current_robot.get()
         row = {
             "schema_version": "opx.lifecycle-event.v1",
             "ts_ns": time.time_ns() if ts_ns is None else ts_ns,
@@ -261,7 +278,11 @@ class ClientLifecycleWriter:
             },
             "request": request.as_event_request(),
             "event": event,
-            "attrs": {**(slot.attrs() if slot is not None else {}), **(attrs or {})},
+            "attrs": {
+                **(slot.attrs() if slot is not None else {}),
+                **({"robot": robot} if robot is not None else {}),
+                **(attrs or {}),
+            },
         }
         payload = (
             json.dumps(row, separators=(",", ":"), sort_keys=True).encode("utf-8")

@@ -38,6 +38,7 @@ from decoupled_engine.srt.configs.model_config import (
 )
 from decoupled_engine.srt.distributed.utils import get_pp_indices
 from decoupled_engine.srt.environ import envs
+from decoupled_engine.srt.mem_cache.unified_cache import pear_gdn_policy
 from decoupled_engine.srt.layers.quantization.fp4_kv_cache_quant_method import (
     get_kv_cache_quant_method,
     resolve_kv_cache_quant,
@@ -120,6 +121,7 @@ from decoupled_engine.srt.runtime_context import (
 )
 from decoupled_engine.srt.server_args import ServerArgs
 from decoupled_engine.srt.speculative.draft_parallel import legacy_draft_attn_tp_size
+from decoupled_engine.srt.speculative.pear_tree import skips_gdn_intermediate
 from decoupled_engine.srt.speculative.spec_info import SpeculativeAlgorithm
 from decoupled_engine.srt.utils.common import (
     cpu_has_amx_support,
@@ -3145,6 +3147,18 @@ class KVCacheConfigurator:
         if self.mambaish_config is not None:
             ratio = self._calculate_mamba_ratio()
             mamba_cap = get_schedule().max_mamba_cache_size // ratio
+            if (
+                pear_gdn_policy.enabled()
+                and get_schedule().max_running_requests is not None
+                and pear_gdn_policy.device_pool_slots(1) is not None
+            ):
+                # Rule 4 sized the pool: the cached-text share is not the
+                # running requests'; each running request holds three slots.
+                ratio = pear_gdn_policy.SLOTS_PER_RUNNING_REQUEST
+                cached = pear_gdn_policy.device_pool_slots(
+                    1
+                ) - pear_gdn_policy.SLOTS_PER_RUNNING_REQUEST
+                mamba_cap = (get_schedule().max_mamba_cache_size - cached) // ratio
             if mamba_cap < max_num_reqs:
                 capped_by_mamba = True
                 logger.warning(
@@ -3310,7 +3324,39 @@ class KVCacheConfigurator:
             assert get_spec().speculative_num_draft_tokens is not None
             assert get_schedule().max_running_requests is not None
 
-        if get_schedule().max_mamba_cache_size is not None:
+        pear_running = (
+            max(1, get_schedule().max_running_requests // self.attn_dp_size)
+            if pear_gdn_policy.enabled()
+            and get_schedule().max_running_requests is not None
+            else None
+        )
+        pear_slots = (
+            pear_gdn_policy.device_pool_slots(pear_running)
+            if pear_running is not None
+            else None
+        )
+        if pear_slots is not None:
+            # PEAR GDN cache rule 4: running requests x 3 + cached texts x
+            # (average length / 8,192 + 1) state slots; KV takes the rest.
+            get_context().override(
+                "mamba_pool.pear_gdn_rule4", max_mamba_cache_size=pear_slots
+            )
+            if reserves_spec_state and not skips_gdn_intermediate():
+                intermediate_size = (
+                    stage_per_req
+                    * (pear_running + 1)
+                    * get_spec().speculative_num_draft_tokens
+                )
+                total_rest_memory = total_rest_memory - (intermediate_size / (1 << 30))
+            logger.info(
+                "PEAR GDN cache pool: %d state slots (%d running requests x %d + "
+                "cached texts); %.2f GB per slot",
+                pear_slots,
+                pear_running,
+                pear_gdn_policy.SLOTS_PER_RUNNING_REQUEST,
+                stage_per_req / (1 << 30),
+            )
+        elif get_schedule().max_mamba_cache_size is not None:
             # Use explicitly set max_mamba_cache_size
             get_context().override(
                 "mamba_pool.per_dp_shard",

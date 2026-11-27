@@ -53,6 +53,22 @@ def within_error_limits(errors):
     return all(errors[name] <= limit for name, limit in ERROR_LIMITS.items())
 
 
+def unfitted_columns(x_train):
+    """Feature columns the training windows cannot inform, fitted as 0: a column nonzero in fewer than
+    5% of the windows (and fewer than three), or a constant column after an earlier kept constant one
+    (a second step term, e.g. a dense model's expert fraction of 1 beside the step count)."""
+    dropped, constant_kept = [], False
+    for j in range(x_train.shape[1]):
+        column = x_train[:, j]
+        if int(np.count_nonzero(column)) < max(3, math.ceil(0.05 * len(column))):
+            dropped.append(j)
+        elif np.all(column == column[0]):
+            if constant_kept:
+                dropped.append(j)
+            constant_kept = True
+    return dropped
+
+
 def fit_steps(features, seconds, *, minimum_samples=60, train_samples=None):
     """Chronological 70/30 holdout; scale columns before nonnegative fitting.
 
@@ -68,6 +84,9 @@ def fit_steps(features, seconds, *, minimum_samples=60, train_samples=None):
     split = int(len(y) * TRAIN_FRACTION) if train_samples is None else train_samples
     if not isinstance(split, int) or not x.shape[1] <= split < len(y):
         raise ValueError("Invalid chronological training split")
+    dropped = unfitted_columns(x[:split])
+    kept = [j for j in range(x.shape[1]) if j not in dropped]
+    full_x, x = x, x[:, kept]
     scale = np.maximum(np.linalg.norm(x[:split], axis=0), 1e-30)
     scaled = x[:split] / scale
     rank = int(np.linalg.matrix_rank(scaled))
@@ -75,7 +94,14 @@ def fit_steps(features, seconds, *, minimum_samples=60, train_samples=None):
         raise ValueError(
             f"Step coefficients not identifiable: rank {rank}/{x.shape[1]}"
         )
-    coefficients = nnls(scaled, y[:split])[0] / scale
+
+    def widen(values):  # the kept columns' coefficients, 0 for the unfitted ones
+        out = np.zeros(full_x.shape[1])
+        out[kept] = values
+        return out
+
+    coefficients = widen(nnls(scaled, y[:split])[0] / scale)
+    x = full_x
     prediction = x[split:] @ coefficients
     truth = y[split:]
     relative = np.abs(prediction - truth) / truth
@@ -85,11 +111,12 @@ def fit_steps(features, seconds, *, minimum_samples=60, train_samples=None):
         total_relative=float(abs(prediction.sum() / truth.sum() - 1)),
     )
     # Refit on all samples only AFTER evaluating the untouched holdout.
-    full_scale = np.maximum(np.linalg.norm(x, axis=0), 1e-30)
-    final = nnls(x / full_scale, y)[0] / full_scale
+    full_scale = np.maximum(np.linalg.norm(x[:, kept], axis=0), 1e-30)
+    final = widen(nnls(x[:, kept] / full_scale, y)[0] / full_scale)
     return dict(
         coefficients=final.tolist(),
         holdout_coefficients=coefficients.tolist(),
+        unfitted_features=dropped,
         samples=len(y),
         train_samples=split,
         errors=errors,

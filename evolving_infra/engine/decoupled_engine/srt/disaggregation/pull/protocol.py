@@ -89,6 +89,16 @@ def _validated_owner_cache_epoch(value: Optional[str]) -> Optional[str]:
     return value
 
 
+def _gdn_checkpoint(value, total_tokens: int) -> Optional[tuple[int, int]]:
+    if value is None:
+        return None
+    if (not isinstance(value, (tuple, list)) or len(value) != 2
+            or any(type(n) is not int for n in value)
+            or not 0 < value[0] <= total_tokens or value[1] < 0):
+        raise ProtocolError("invalid GDN checkpoint length or slot")
+    return tuple(value)
+
+
 # ---------------------------------------------------------------------------
 # Registration blob: the owner's per-rank base pointers
 # ---------------------------------------------------------------------------
@@ -449,6 +459,7 @@ class Message(msgspec.Struct):
             # Optional: owners that predate it (or run no servicer) omit it.
             owner_peer_kv_addr=str(addr) if addr else None,
             owner_cache_epoch=_validated_owner_cache_epoch(p.get("owner_cache_epoch")),
+            gdn_checkpoint=_gdn_checkpoint(p.get("gdn_checkpoint"), int(p["total_tokens"])),
         )
 
     def final_generations(self) -> Dict[str, Dict[int, int]]:
@@ -629,6 +640,8 @@ def make_final(
     epoch = _validated_owner_cache_epoch(final.owner_cache_epoch)
     if epoch is not None:
         payload["owner_cache_epoch"] = epoch
+    if final.gdn_checkpoint is not None:
+        payload["gdn_checkpoint"] = _gdn_checkpoint(final.gdn_checkpoint, final.total_tokens)
     return Message(
         type=MSG_FINAL,
         transfer_id=final.transfer_id,

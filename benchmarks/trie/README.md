@@ -66,6 +66,10 @@ single-agent replay remains supported. Claude Code session replay builds v3
 tasks with hash-block prompts, one cache salt per task and a stationary warm
 start; see [Claude Code trace replay](docs/cc-trace-replay.md).
 
+PEAR robot episodes (LIBERO) are converted and replayed as described in
+[PEAR robot replay](docs/pear-libero-replay.md): N robots, chat-turn actual-output
+context, sampling at the recorded output length.
+
 For Roadmap/EdgeBench task isolation, add
 [`trajectory_prefix_tokens=10`](docs/trajectory-prefix.md): one random prefix
 per admitted trajectory, retained by its later turns and child agents.

@@ -473,7 +473,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             max_num_token=self.max_num_token,
             hidden_size=self.model_runner.model_config.hidden_size,
             next_token_logits_buffer=self.model_runner.graph_shared_output.get_logits_buffer(
-                self.model_runner.model_config.vocab_size, rows=logits_buffer_rows
+                self.model_runner.model_config.vocab_size,
+                rows=logits_buffer_rows,
+                dtype=self._logits_buffer_dtype(),
             ),
             dtype=self.model_runner.model_config.dtype,
             num_dp_ranks=self.num_dp_ranks,
@@ -606,6 +608,19 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     def _next_token_logits_buffer_capacity_rows(self, max_num_tokens: int) -> int:
         """Rows reserved for the largest shared logits output."""
         return max_num_tokens
+
+    def _logits_buffer_dtype(self) -> torch.dtype:
+        """bf16 for a DFlash target verify under SGLANG_PEAR_VERIFY_LOGITS_BF16 (the
+        bf16 lm_head output is copied as is); fp32 otherwise."""
+        if (
+            envs.SGLANG_PEAR_VERIFY_LOGITS_BF16.get()
+            and not self.model_runner.is_draft_worker
+            and self.model_runner.spec_algorithm.is_dflash_family()
+            and self.capture_forward_mode == ForwardMode.TARGET_VERIFY
+            and self.model_runner.model_config.dtype == torch.bfloat16
+        ):
+            return torch.bfloat16
+        return torch.float
 
     def _forks_draft_metadata_prep(self) -> bool:
         from decoupled_engine.srt.layers.attention.deepseek_v4_backend import (

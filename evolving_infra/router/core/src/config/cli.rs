@@ -676,14 +676,17 @@ pub struct Cli {
     /// 100 MiB for long multi-image requests).
     #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..=4096))]
     pub max_completions_body_mib: u64,
-    /// Screenshot-aware token ids (Kimi K2.5/K2.6): PATH = the engine's
-    /// image configuration as JSON (the trace's `metadata.image_config`:
-    /// layout_type kimi_k25, image_token_id, patch_size, merge_kernel_size,
+    /// Screenshot-aware token ids (Kimi K2.5/K2.6, Qwen3.5): PATH = the
+    /// engine's image configuration as JSON (the trace's
+    /// `metadata.image_config`, the frontend's `image_config`): layout_type
+    /// kimi_k25 with image_token_id, patch_size, merge_kernel_size,
     /// in_patch_limit, patch_limit_on_one_side, fixed_output_tokens,
-    /// image_mean, image_std). A token-id `/v1/completions` request with
+    /// image_mean, image_std; or layout_type qwen3_5 with image_token_id,
+    /// patch_size, merge_size, temporal_patch_size, min_pixels, max_pixels,
+    /// image_mean, image_std. A token-id `/v1/completions` request with
     /// `image_data` data URIs then routes on the engine's radix view (each
-    /// image placeholder expanded to its MoonViT token count of its layout
-    /// pad value), and the router adds `prepared_image_layout` to the
+    /// image placeholder expanded to its token count of its layout pad
+    /// value), and the router adds `prepared_image_layout` to the
     /// forwarded body so the engine keys its cache with the same pad
     /// values (engine support: decoupled_engine/image_layout.py, prepared-image replay).
     /// Requests it cannot read route as before (counted in
@@ -4862,6 +4865,21 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(cfg.proxy.image_layout.unwrap().image_token_id, 163_605);
+        let qwen: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/qwen3_5_image_layout_golden.json"
+        ))
+        .unwrap();
+        std::fs::write(&path, qwen["config"].to_string()).unwrap();
+        let cfg = into_config(&[
+            "--model-id",
+            "m",
+            "--worker-urls",
+            "http://h:1",
+            "--image-layout-config",
+            p,
+        ])
+        .unwrap();
+        assert_eq!(cfg.proxy.image_layout.unwrap().image_token_id, 248_056);
         std::fs::write(&path, "{}").unwrap();
         assert!(into_config(&[
             "--model-id",

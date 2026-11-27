@@ -5,7 +5,7 @@ import pytest
 from openai.types.completion_choice import CompletionChoice
 from openai.types.completion_usage import CompletionUsage, PromptTokensDetails
 
-from trie.client import Client, _extension_token_ids
+from trie.client import Client, _extension_token_ids, validated_sampling
 from trie.client_lifecycle import RequestTiming
 from trie.results import StreamAccumulator
 
@@ -379,6 +379,60 @@ def test_deterministic_sampling_uses_greedy_parameters() -> None:
     assert call["temperature"] == 0.0
     assert call["top_p"] == 1.0
     assert call["extra_body"]["top_k"] == 1
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_strict_replay_sends_the_configured_sampling(stream) -> None:
+    choice = CompletionChoice(
+        finish_reason="length",
+        index=0,
+        logprobs=None,
+        text="hi",
+        prompt_token_ids=[1, 2, 3],
+        token_ids=[32, 48],
+    )
+    response = (
+        AsyncChunks([
+            SimpleNamespace(choices=[SimpleNamespace(text="hi", model_extra={
+                "prompt_token_ids": [1, 2, 3], "token_ids": [32, 48]})], usage=None, model_extra={}),
+            SimpleNamespace(choices=[], usage=_usage(), model_extra={}),
+        ])
+        if stream
+        else SimpleNamespace(choices=[choice], usage=_usage(), model_extra={})
+    )
+    client, completions = _client(response)
+    client._sampling = validated_sampling(1.0, 0.95, -1)
+
+    asyncio.run(
+        client._execute_request(
+            [1, 2, 3],
+            2,
+            stream=stream,
+            trace_start=0.0,
+            stream_acc=StreamAccumulator(),
+            return_token_ids=True,
+            deterministic_sampling=True,
+        )
+    )
+
+    call = completions.calls[0]
+    assert (call["temperature"], call["top_p"], call["extra_body"]["top_k"]) == (1.0, 0.95, -1)
+    assert call["max_tokens"] == 2 and call["extra_body"]["ignore_eos"] is True
+    assert "forced_output_token_ids" not in call["extra_body"]
+
+
+def test_sampling_parameters_are_validated_and_need_model_output() -> None:
+    def make(**kwargs):
+        return Client(endpoint="http://127.0.0.1:1/v1", model="fake", api_key="x", **kwargs)
+
+    assert make(replay_output_mode="model", temperature=1.0, top_p=0.95, top_k=-1)._sampling == {
+        "temperature": 1.0, "top_p": 0.95, "top_k": -1}
+    assert make()._sampling == {"temperature": 0.0, "top_p": 1.0, "top_k": 1}
+    with pytest.raises(ValueError, match="requires replay_output_mode=model"):
+        make(temperature=1.0, top_p=0.95, top_k=-1)
+    for bad in ({"temperature": -1.0}, {"top_p": 0.0}, {"top_p": 1.5}, {"top_k": 0}, {"top_k": -2}):
+        with pytest.raises(ValueError):
+            make(replay_output_mode="model", **bad)
 
 
 def test_forced_output_token_ids_are_forwarded() -> None:

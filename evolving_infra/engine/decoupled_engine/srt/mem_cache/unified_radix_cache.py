@@ -107,6 +107,7 @@ from decoupled_engine.srt.mem_cache.peer_kv_touch import PeerKVTouchReq
 from decoupled_engine.srt.mem_cache.radix_cache import RadixKey
 from decoupled_engine.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
 from decoupled_engine.srt.mem_cache.swa_memory_pool import SWAKVPool
+from decoupled_engine.srt.mem_cache.unified_cache import pear_gdn_policy
 from decoupled_engine.srt.mem_cache.unified_cache.cache_action import (
     BackupKV,
     CacheAction,
@@ -260,7 +261,8 @@ COMPONENT_REGISTRY: dict[ComponentType, type[TreeComponent]] = {
 # host pressure evicts in the retention order too
 # (UnifiedTreeCore._drive_retention_swa_host_eviction). Window SWA residency
 # also deletes device leaves for host headroom in that order
-# (maintain_swa_host_headroom).
+# (maintain_swa_host_headroom). PEAR's FULL+MAMBA tree separately requires
+# its checkpoint-aware GDN cache.
 _KV_SESSION_RETENTION_COMPONENTS = (
     frozenset({ComponentType.FULL}),
     frozenset({ComponentType.FULL, ComponentType.SWA}),
@@ -455,8 +457,12 @@ class UnifiedRadixCache(BasePrefixCache):
         self.enable_kv_session_retention = getattr(
             params, "enable_kv_session_retention", False
         )
+        components = frozenset(self.tree_components)
+        pear_retention = components == {
+            ComponentType.FULL, ComponentType.MAMBA
+        } and pear_gdn_policy.enabled()
         if self.enable_kv_session_retention and (
-            frozenset(self.tree_components) not in _KV_SESSION_RETENTION_COMPONENTS
+            (components not in _KV_SESSION_RETENTION_COMPONENTS and not pear_retention)
             or self.enable_session_radix_cache
             or params.disable
             or params.eviction_policy.lower() != "lru"
@@ -464,8 +470,8 @@ class UnifiedRadixCache(BasePrefixCache):
         ):
             raise ValueError(
                 "KV session retention requires Python unified FULL-only or "
-                "FULL+SWA LRU cache, without native session radix caching or "
-                "disabled cache"
+                "FULL+SWA or PEAR FULL+MAMBA (SGLANG_PEAR_GDN_CACHE=1) LRU "
+                "cache, without native session radix caching or disabled cache"
             )
         component_registry = COMPONENT_REGISTRY
         if params.component_registry_override:
@@ -1258,6 +1264,20 @@ class UnifiedRadixCache(BasePrefixCache):
             len(getattr(self, "_host_return_imports", {})),
         )
 
+    def _log_host_return_event(self, event: str, oid: str, **fields) -> None:
+        """One key=value line per host-return step on the control leader, so a
+        return's queue, notify, import start and end join by oid (and its D
+        request by rid). Logging only."""
+        if not self._peer_control_leader():
+            return
+        logger.info(
+            "host_return event=%s oid=%s %s t_ms=%d",
+            event,
+            oid,
+            " ".join(f"{k}={v}" for k, v in fields.items()),
+            int(time.time() * 1000),
+        )
+
     def _queue_host_return(self, req, result: InsertResult, key: RadixKey) -> None:
         """Retain existing D host pages for an optional router return command.
 
@@ -1333,6 +1353,13 @@ class UnifiedRadixCache(BasePrefixCache):
         self._host_returns_dirty = True
         self._host_return_stat("d_queued")
         self._host_return_stat("d_queued_suffix_tokens", len(key) - prompt_floor)
+        self._log_host_return_event(
+            "queued",
+            oid,
+            rid=req.rid,
+            prompt=prompt_tokens,
+            tokens=len(key) - prompt_floor,
+        )
 
     def _advance_host_returns(self) -> None:
         """Publish CPU-ready returns and retire imports using existing IO results."""
@@ -1352,6 +1379,7 @@ class UnifiedRadixCache(BasePrefixCache):
                     continue
                 pending.notified = True
                 self._host_return_stat("d_notified")
+                self._log_host_return_event("notified", oid)
                 if self._peer_control_leader():
                     command = pending.command
                     remaining_ms = int((pending.deadline - time.monotonic()) * 1000)
@@ -1386,13 +1414,17 @@ class UnifiedRadixCache(BasePrefixCache):
             if loaded:
                 self._host_return_stat("p_loaded_tokens", int(loaded))
             self._notify_host_return_done(
-                oid, pending[0], "complete" if loaded else "miss"
+                oid, pending[0], "complete" if loaded else "miss", loaded=int(loaded or 0)
             )
         self._log_host_return_stats()
 
-    def _notify_host_return_done(self, oid: str, source: str, status: str) -> None:
-        """Send a CPU-only completion; source releases its bounded host hold."""
+    def _notify_host_return_done(
+        self, oid: str, source: str, status: str, loaded: int = 0
+    ) -> None:
+        """Send a CPU-only completion; source releases its bounded host hold.
+        ``status`` is the outcome or the reason the import was declined."""
         self._host_return_stat("p_" + status)
+        self._log_host_return_event("import_done", oid, status=status, loaded=loaded)
         if self._peer_control_leader():
             self.peer_kv_servicer.notify_peer(
                 source,
@@ -1451,7 +1483,9 @@ class UnifiedRadixCache(BasePrefixCache):
             and bool(source)
             and isinstance(tokens, list)
             and 0 < len(tokens) <= 1024 * 1024
-            and all(type(t) is int and 0 <= t < (1 << 31) for t in tokens)
+            # Image positions hold pad values up to about 2^62; the key below
+            # stores token ids as signed 64-bit integers.
+            and all(type(t) is int and 0 <= t < (1 << 63) for t in tokens)
             and type(prompt) is int
             and 0 < prompt <= len(tokens)
             and type(timeout) is int
@@ -1513,6 +1547,9 @@ class UnifiedRadixCache(BasePrefixCache):
         )
         self._host_return_stat("p_import_started")
         self._host_return_stat("p_import_requested_tokens", len(key) - matched)
+        self._log_host_return_event(
+            "import_started", oid, matched=matched, requested=len(key) - matched
+        )
         self.prefetch_from_storage(
             _host_return_handle(oid),
             anchor.id,
@@ -2030,6 +2067,12 @@ class UnifiedRadixCache(BasePrefixCache):
         self.linker = UnifiedCacheLinkerWrapper(self, cache_linker)
 
     def reset(self) -> None:
+        if getattr(self.tree_core, "pear_gdn", False):
+            # PEAR GDN cache rules: what the tree held, logged at each flush.
+            logger.info(
+                "PEAR GDN cache audit before flush: %s",
+                self.tree_core.pear_gdn_audit(),
+            )
         self._clear_host_returns()
         # SGLANG_HICACHE_SKIP_IDLE_SYNC: sync on the next step.
         self._idle_sync_all_idle = False
@@ -2161,6 +2204,11 @@ class UnifiedRadixCache(BasePrefixCache):
                 storage_extra_config.setdefault(
                     "file_storage_path", server_args.file_storage_path
                 )
+        storage_prefetch_threshold = (
+            self._storage_attachment.resolve_prefetch_threshold(
+                storage_prefetch_threshold
+            )
+        )
 
         attach_hybrid_pool_to_unified_cache(
             self,
@@ -2784,6 +2832,44 @@ class UnifiedRadixCache(BasePrefixCache):
                         break
             finally:
                 self.tree_core.evict_device_end(ct)
+            if (
+                ct == ComponentType.MAMBA
+                and getattr(self.tree_core, "pear_gdn", False)
+                and not target_reached(ct)
+                and tracker[ct] < request_cnt
+            ):
+                self._pear_gdn_state_fallback(ct, walk_quota, tracker, target_reached)
+
+    def _pear_gdn_state_fallback(self, ct, walk_quota, tracker, target_reached) -> None:
+        """Last resort under the PEAR GDN cache rules: every unlocked text tail
+        is gone and the state pool is still short, so drop internal checkpoint
+        states by LRU (the KV stays). Each drop is counted and logged."""
+        self.tree_core.pear_gdn_state_fallback = True
+        try:
+            self.tree_core.evict_device_start(ct, walk_quota)
+            try:
+                while True:
+                    node_id, made_progress = self._evict_device_next_node(ct, tracker)
+                    if node_id is None:
+                        if not made_progress:
+                            break
+                    else:
+                        backup_kv = self._evict_device_leaf(node_id, tracker)
+                        if backup_kv is not None:
+                            written = self._execute_and_commit_kv_backup(
+                                backup_kv, write_back=True
+                            )
+                            if written > 0:
+                                self.writing_check(write_back=True)
+                                self._demote(node_id, tracker)
+                            else:
+                                self._drop_subtree_no_host(node_id, tracker)
+                    if target_reached(ct) or tracker[ct] >= walk_quota:
+                        break
+            finally:
+                self.tree_core.evict_device_end(ct)
+        finally:
+            self.tree_core.pear_gdn_state_fallback = False
 
     def _tracks_write_through_unbacked_evictions(self) -> bool:
         return (
@@ -5560,6 +5646,47 @@ class UnifiedRadixCache(BasePrefixCache):
                 release(host_indices)
                 revoke()
                 return
+        # The recurrent-state pool of a hybrid model (one slot per fetch) is
+        # staged next to the KV pages, as on the inexact hit path; its transfer
+        # was built before the hit was known, without a host slot. Every rank
+        # launches with its slot or none does.
+        state_xfers = {
+            ct: xfers
+            for ct, xfers in info.comp_xfers.items()
+            if ct == ComponentType.MAMBA
+        }
+        if state_xfers:
+            unstaged = [
+                t
+                for xfers in state_xfers.values()
+                for t in xfers
+                if t.host_indices is None and not t.indices_from_pool
+            ]
+            try:
+                staged = self._alloc_prefetch_aux_staging(
+                    info._replace(comp_xfers=state_xfers), alloc_len
+                )
+            except Exception:
+                logger.warning("peer endpoint state staging failed", exc_info=True)
+                staged = False
+            ready = torch.tensor(int(staged), dtype=torch.int)
+            self._all_reduce(ready, torch.distributed.ReduceOp.MIN)
+            if ready.item() == 0:
+                # A local failure has already returned its slots; give back
+                # what this rank took when another rank failed.
+                for transfer in unstaged:
+                    if transfer.host_indices is None:
+                        continue
+                    try:
+                        cc.mem_pool_host.free(transfer.host_indices, pool=transfer.name)
+                    except Exception:
+                        logger.error(
+                            "peer endpoint state staging rollback failed", exc_info=True
+                        )
+                    transfer.host_indices = None
+                release(host_indices)
+                revoke()
+                return
         operation.host_indices = host_indices
         self.ongoing_prefetch[request] = info._replace(host_indices=host_indices)
         if buffer_mode:
@@ -7380,10 +7507,16 @@ class UnifiedRadixCache(BasePrefixCache):
         frac = envs.SGLANG_KV_SESSION_HOST_EVICT_MIN_FRACTION.get()
         if frac <= 0:
             return 0
-        name = PoolName.SWA if component_type == ComponentType.SWA else None
+        name = {
+            ComponentType.SWA: PoolName.SWA,
+            ComponentType.MAMBA: PoolName.MAMBA,
+        }.get(component_type)
         if name is not None and name not in group.entry_map:
             return 0
-        return ceil_align(int(group.get_pool(name).size * frac), self.page_size)
+        pool = group.get_pool(name)
+        # A Mamba row holds a complete checkpoint. Its unit is one slot.
+        unit = 1 if component_type == ComponentType.MAMBA else self.page_size
+        return ceil_align(int(pool.size * frac), unit)
 
     def _swa_host_shortfall(self) -> int:
         """Host tokens missing to the SWA_HOST_LOW_WATERMARK headroom over the

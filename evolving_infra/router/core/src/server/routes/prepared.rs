@@ -4,7 +4,10 @@
 //! Prepared input planning and Backend lifecycle callbacks. Full token arrays
 //! stay at the tokenizer; these endpoints handle only descriptors and events.
 use crate::{
-    backend::{execution::ExecutionEvent, sglang::request::cancel_engines},
+    backend::{
+        execution::{ExecutionEvent, IMPORT_FAILED_ABORT_PREFIX},
+        sglang::request::cancel_engines,
+    },
     server::{app_context::AppContext, error::ApiError},
 };
 use axum::{extract::State, http::HeaderMap, Json};
@@ -386,25 +389,39 @@ pub async fn replace_roles(
 #[serde(deny_unknown_fields)]
 pub struct MigrationQuery {
     reservation_id: String,
+    /// The D-leg's abort message, sent when it names a failed KV import.
+    #[serde(default)]
+    abort_message: Option<String>,
 }
-/// Tell a tokenizer whether a D-leg it saw aborted was moved off a draining worker.
+/// Tell a tokenizer whether a D-leg it saw aborted moves to a new pair.
 ///
 /// # Inputs
-/// `headers` carry the execution's callback credential; `req` names its reservation.
+/// `headers` carry the execution's callback credential; `req` names its reservation
+/// and, for a D-leg its engine ended because the KV import failed, the abort message.
 ///
 /// # Outputs
-/// `{"migrating": true}` when a decode->prefill drain aborted the D-leg, so the
-/// tokenizer resumes the request on a newly placed pair; otherwise false.
-/// `BadRequest` for an unknown reservation or a wrong credential.
+/// `{"migrating": true}` when a decode->prefill drain aborted the D-leg, or when the
+/// abort message starts with [`IMPORT_FAILED_ABORT_PREFIX`] and the D-leg has not
+/// ended (it is then marked migrating), so the tokenizer resumes the request on a
+/// newly placed pair; otherwise false. `BadRequest` for an unknown reservation or a
+/// wrong credential.
 pub async fn migration(
     State(ctx): State<Arc<AppContext>>,
     headers: HeaderMap,
     Json(req): Json<MigrationQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let migrating = ctx
-        .executions
-        .migration_status(&req.reservation_id, bearer(&headers)?)
-        .map_err(ApiError::BadRequest)?;
+    let token = bearer(&headers)?;
+    let failed_import = req
+        .abort_message
+        .as_deref()
+        .is_some_and(|m| m.starts_with(IMPORT_FAILED_ABORT_PREFIX));
+    let migrating = if failed_import {
+        ctx.executions
+            .migrate_failed_import(&req.reservation_id, token)
+    } else {
+        ctx.executions.migration_status(&req.reservation_id, token)
+    }
+    .map_err(ApiError::BadRequest)?;
     Ok(Json(json!({"migrating": migrating})))
 }
 
@@ -594,6 +611,45 @@ mod tests {
         let body = response.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(
             serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"migrating": false})
+        );
+    }
+
+    /// A D-leg its engine ended because the KV import failed migrates; a D-leg
+    /// aborted with any other message does not.
+    #[tokio::test]
+    async fn a_failed_import_abort_migrates_the_d_leg() {
+        let ask = |message: String| async move {
+            let ctx = AppContext::stub();
+            let mut state =
+                crate::backend::state::BackendState::new(Arc::new(tokio::sync::Notify::new()));
+            ctx.executions.install_claimed_for_test(
+                "r",
+                "secret",
+                ["http://p", "http://d"],
+                state.reserve("http://p", 1),
+            );
+            let app = crate::server::app::build_router(Arc::new(ctx));
+            let request = Request::builder()
+                .method("POST")
+                .uri("/symmetric_pd/migration")
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer secret")
+                .body(Body::from(
+                    json!({"reservation_id": "r", "abort_message": message}).to_string(),
+                ))
+                .unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<Value>(&body).unwrap()
+        };
+        assert_eq!(
+            ask(format!("{IMPORT_FAILED_ABORT_PREFIX}read_failed:rc=-2")).await,
+            json!({"migrating": true})
+        );
+        assert_eq!(
+            ask("aborted by client".into()).await,
             json!({"migrating": false})
         );
     }

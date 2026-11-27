@@ -32,6 +32,16 @@ def kimi_image_config():
     }
 
 
+def qwen_image_config():
+    """PEAR's (Qwen3.5) frozen image layout fields, as the frontend serves them."""
+    return {
+        "layout_type": "qwen3_5", "image_token_id": 248056,
+        "patch_size": 16, "merge_size": 2, "temporal_patch_size": 2,
+        "min_pixels": 65536, "max_pixels": 16777216,
+        "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5],
+    }
+
+
 class PreparedFrontendTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.calls, self.runners = [], []
@@ -191,10 +201,10 @@ class PreparedFrontendTests(unittest.IsolatedAsyncioTestCase):
             "vision_downsample_ratio": 3, "vision_max_n_token": 384,
             "vision_min_pixels": 147456, "vision_max_wh_ratio": None,
         }
-        for image in (kimi_image_config(), dsv4):
+        for image in (kimi_image_config(), qwen_image_config(), dsv4):
             for mode in ("json", "stream"):
                 with self.subTest(layout=image.get("layout_type", "dsv4"), mode=mode):
-                    if image.get("layout_type") == "kimi_k25" and not HAS_IMAGE_LAYOUT:
+                    if image.get("layout_type") in ("kimi_k25", "qwen3_5") and not HAS_IMAGE_LAYOUT:
                         self.skipTest(NO_IMAGE_LAYOUT)
                     self.calls.clear()
                     self.mode = mode
@@ -211,6 +221,21 @@ class PreparedFrontendTests(unittest.IsolatedAsyncioTestCase):
                         ("place", {"prepared": original}), ("forward", self.make_plan()),
                     ])
                     self.assertEqual(self.prepared, original)
+
+    @unittest.skipUnless(HAS_IMAGE_LAYOUT, NO_IMAGE_LAYOUT)
+    async def test_invalid_qwen_image_contract_never_contacts_router(self):
+        invalid = [qwen_image_config() | change for change in (
+            {"patch_size": 0}, {"merge_size": True}, {"max_pixels": 1024},
+            {"image_std": [0.5, 0, 0.5]}, {"image_mean": (0.5, 0.5, 0.5)}, {"unexpected": "field"})]
+        missing = qwen_image_config()
+        del missing["temporal_patch_size"]
+        invalid.append(missing)
+        for image in invalid:
+            with self.subTest(image=image):
+                self.prepared["content"]["hash_spec"]["image_config"] = image
+                with self.assertRaisesRegex(ValueError, "invalid image preprocessing contract"):
+                    await self.scheduler.submit_prepared(self.tokenizer_url, self.prepared)
+        self.assertEqual(self.calls, [])
 
     @unittest.skipUnless(HAS_IMAGE_LAYOUT, NO_IMAGE_LAYOUT)
     async def test_invalid_kimi_image_contract_never_contacts_router(self):

@@ -8,6 +8,7 @@ from typing import Optional, Sequence
 import numpy as np
 import torch
 
+from decoupled_engine.srt.environ import envs
 from decoupled_engine.srt.mem_cache.device_pool_info import MambaStateBufferInfo
 from decoupled_engine.srt.mem_cache.pool_host.base import (
     HostKVCache,
@@ -348,6 +349,23 @@ class MambaPoolHost(HostKVCache):
         self.can_use_write_back_jit = True
         self._temporal_can_use_jit = False
         self._conv_can_use_jit = [False] * len(self.conv_buffer)
+        if (
+            envs.SGLANG_PEAR_GDN_STAGED_HOST_BACKUP.get()
+            and _is_cuda
+            and self.layout == "page_first"
+            and self.pin_memory
+            and self.temporal_state_elem_size > 0
+            and self.temporal_state_elem_size * self.temporal_dtype.itemsize % 16 == 0
+            and all(layer.is_contiguous() for layer in self.temporal_device_layers)
+        ):
+            # One slot fits every layer of a checkpoint. Successive slots reuse
+            # it in FIFO order on the controller's single D2H stream.
+            self.temporal_staging_buffer = torch.empty(
+                (1, self.num_mamba_layers, self.temporal_state_elem_size),
+                device=self._buffer_device,
+                dtype=self.temporal_dtype,
+            )
+            self._temporal_can_use_jit = True
 
     def get_hybrid_pool_buffer(self):
         # Expose all mamba host tensors that need Mooncake buffer registration.
@@ -790,13 +808,31 @@ class MambaPoolHost(HostKVCache):
             else self.buffer_info.conv
         )
         if self.layout in ["page_first", "page_first_direct"]:
+            stage_temporal = (
+                io_backend == "kernel"
+                and self._temporal_can_use_jit
+                and host_indices.device.type == "cpu"
+            )
+            if stage_temporal:
+                from decoupled_engine.kernels.ops.kvcache.hicache import (
+                    transfer_hicache_all_layer_mla_staged_lf_pf,
+                )
+
+                transfer_hicache_all_layer_mla_staged_lf_pf(
+                    self.temporal_device_ptrs,
+                    device_indices,
+                    host_indices,
+                    self.temporal_staging_buffer,
+                    self.temporal_buffer,
+                    page_size=1,
+                )
             if io_backend == "kernel" and host_indices.device != device_indices.device:
                 # The mamba JIT kernel wants both index tensors on the device;
                 # the staged MHA/MLA write path hands us CPU host indices.
                 # Convert once here rather than per conv/temporal tensor.
                 host_indices = host_indices.to(device_indices.device, non_blocking=True)
             # no ssm state on conv-only models: a 0-size batched memcpy errors
-            if self.temporal_state_elem_size > 0:
+            if self.temporal_state_elem_size > 0 and not stage_temporal:
                 self._copy_tensor_all_layers_lf_pf(
                     src_layers=temporal_layers,
                     dst=self.temporal_buffer,

@@ -34,10 +34,18 @@ fn golden() -> Value {
     serde_json::from_str(include_str!("../fixtures/kimi_image_layout_golden.json")).unwrap()
 }
 
+fn qwen_golden() -> Value {
+    serde_json::from_str(include_str!("../fixtures/qwen3_5_image_layout_golden.json")).unwrap()
+}
+
 fn build_ctx(url: String, body_mib: usize, layout: bool) -> Arc<AppContext> {
-    let image_layout: Option<&'static ImageLayoutConfig> = layout.then(|| {
+    build_ctx_with(url, body_mib, layout.then(golden))
+}
+
+fn build_ctx_with(url: String, body_mib: usize, layout: Option<Value>) -> Arc<AppContext> {
+    let image_layout: Option<&'static ImageLayoutConfig> = layout.map(|g| {
         &*Box::leak(Box::new(
-            ImageLayoutConfig::from_value(golden()["config"].clone()).unwrap(),
+            ImageLayoutConfig::from_value(g["config"].clone()).unwrap(),
         ))
     });
     let cfg = Config {
@@ -148,8 +156,16 @@ async fn default_cap_rejects_6_mib_and_the_flag_admits_it() {
 
 #[tokio::test]
 async fn image_layout_is_injected_and_the_prompt_is_unchanged() {
+    injected_layout_equals_python(golden()).await;
+}
+
+#[tokio::test]
+async fn qwen3_5_image_layout_is_injected_and_the_prompt_is_unchanged() {
+    injected_layout_equals_python(qwen_golden()).await;
+}
+
+async fn injected_layout_equals_python(g: Value) {
     let mock = MockWorker::start(vec![]).await;
-    let g = golden();
     let uris: Vec<Value> = g["images"]
         .as_array()
         .unwrap()
@@ -165,7 +181,7 @@ async fn image_layout_is_injected_and_the_prompt_is_unchanged() {
         "cache_salt": "s",
         "rid": "rid_0123456789abcdef0123456789abcdef",
     });
-    let ctx = build_ctx(mock.url.clone(), 64, true);
+    let ctx = build_ctx_with(mock.url.clone(), 64, Some(g.clone()));
     let (status, _) = post(
         ctx.clone(),
         "/v1/completions",

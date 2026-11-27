@@ -46,12 +46,17 @@ def fit_bundle(*, windows, decode_rows, workers, start, end, experts, top_k,
         own={}
         rows=[w for w in windows if w['node']==node]
         if rows:
+            own_error=None
             try:
                 try:
                     model=fit_prefill(rows,split_time=split,window_secs=window_secs)
                     model['method']=('per_node_five_term_nnls' if len(model['coefficients']) == 5
                                      else 'per_node_four_term_nnls')
                 except ValueError as exc:
+                    own_error=str(exc)
+                    if any(len(w['features'])!=len(predeclared_prefill_shape) for w in rows):
+                        raise ValueError(f'the prefill prior has {len(predeclared_prefill_shape)} terms but '
+                                         'the windows carry vision work (5 terms): give a five-term prior') from exc
                     model=fit_prefill_scale(rows,split_time=split,
                         reference_coefficients=predeclared_prefill_shape,window_secs=window_secs)
                     model['full_fit_unavailable']=str(exc)
@@ -65,7 +70,8 @@ def fit_bundle(*, windows, decode_rows, workers, start, end, experts, top_k,
                              calibration_node=node)
                 own['prefill']=model
             except ValueError as exc:
-                failures[node+':prefill']=str(exc)
+                failures[node+':prefill']=(str(exc) if own_error is None
+                                           else f'own fit: {own_error}; prior-shape scale: {exc}')
         if decode_rows.get(node):
             try:
                 model=fit_decode(decode_rows[node],start=start,end=end,experts=experts,top_k=top_k)

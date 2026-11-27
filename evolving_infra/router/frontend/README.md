@@ -45,6 +45,11 @@ validate replay input from the generation response, through the tokenizer's
 output connection. The prepared descriptor and Rust planning request still
 contain only hashes/counts, never the full token array.
 
+`generation.return_logprob` (boolean), `generation.logprob_start_len` (integer,
+at least -1) and `generation.top_logprobs_num` (integer, at least 0) are optional
+and passed unchanged to the engines, so the engine's log-probabilities come back
+in the response's `meta_info` as with a direct `/generate` request.
+
 Here `request_id` is the globally unique **engine RID**, derived upstream from
 `agent_id/subagent_id/request_id`. It is not the numeric agent step alone.
 
@@ -70,11 +75,26 @@ Consumers must validate `hash_spec`, not guess the scheme from the policy name.
 
 ## Uploaded images
 
-DeepSeek-V4 Vision deployments set `image_config` to the checkpoint's fixed
-`image_token_id`, `vision_patch_size`, `vision_downsample_ratio`,
-`vision_max_n_token`, `vision_min_pixels` and `vision_max_wh_ratio`. The matching
-engine's `decoupled_engine/image_layout.py` must be reachable as above; the frontend
-uses this file without loading Torch or running ViT. `public_url` must name a
+`image_config` holds the checkpoint's fixed image fields, as the engine's
+`decoupled_engine/image_layout.py` freezes them (its `image_config` function):
+
+| Checkpoint | `image_config` |
+|---|---|
+| DeepSeek-V4 Vision | `image_token_id`, `vision_patch_size`, `vision_downsample_ratio`, `vision_max_n_token`, `vision_min_pixels`, `vision_max_wh_ratio` |
+| Kimi K2.5/K2.6, GLM-5.2-Vision | `layout_type: kimi_k25`, `image_token_id`, `patch_size`, `merge_kernel_size`, `in_patch_limit`, `patch_limit_on_one_side`, `fixed_output_tokens` (null), `image_mean`, `image_std` |
+| Qwen3.5 (PEAR) | `layout_type: qwen3_5`, `image_token_id`, `patch_size`, `merge_size`, `temporal_patch_size`, `min_pixels`, `max_pixels`, `image_mean`, `image_std` |
+
+For Qwen3.5 the values come from the checkpoint's `config.json` (`image_token_id`) and
+the `image_processor` entry of its `processor_config.json`: `min_pixels` and
+`max_pixels` are `size.shortest_edge` and `size.longest_edge`. For PEAR
+(`mit-han-lab/Qwen3.8-27B-PEAR`) they are 248056, 16, 2, 2, 65536, 16777216 and
+mean and std `[0.5, 0.5, 0.5]`; a 512x512 image takes 256 tokens. Its engine must
+run with the checkpoint's own image processor settings (no `--mm-process-config`
+image options), or it refuses prepared layouts.
+
+The service refuses to start when `image_config` is not exactly one of these. The
+engine's `image_layout.py` must be reachable as above; the frontend uses this file
+without loading Torch or running ViT. `public_url` must name a
 distributed-tokenizer address reachable from every worker. Omitting `image_config`
 retains the text-only deployment contract.
 
@@ -267,11 +287,19 @@ without it the reservation stays unknown.
 ## Resuming a migrated D-leg
 
 When the Router drains a worker that moves from decode to prefill, it aborts the
-D-legs still running there and marks them as migrating. A streamed exchange relays
+D-legs still running there and marks them as migrating. A D-leg whose KV import
+failed (late D) is ended by its engine with an abort message that starts with
+`symmetric P/D import failed: `; such a D-leg migrates too. Under late D choose,
+a candidate whose first event is such an abort is the request's D-leg (an import
+starts only after the prefill admitted that candidate): it is reported bound like
+a candidate that streams output, and its abort goes to the migration query. A streamed exchange relays
 whole SSE lines, so the distributed-tokenizer can hold back an abort event. On a
 D abort it asks
 `POST <callback base>/migration` (`/symmetric_pd/migration` next to the callback
-endpoint) with the plan's callback token. Only for `{"migrating": true}`, and only
+endpoint) with the plan's callback token, and with the abort message
+(`abort_message`, at most 200 characters) when it starts with that prefix; the
+Router then marks the execution migrating if its D-leg has not ended. Only for
+`{"migrating": true}`, and only
 for incremental streams whose events add up to the reported `completion_tokens`,
 the distributed-tokenizer resumes; any other abort fails the stream as before.
 

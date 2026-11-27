@@ -67,6 +67,10 @@ PAPER = {
     "delay_scale": "1",                         # tool and user waits at recorded length
     "trajectory_prefix_tokens": "10",           # a per-agent prefix, so agents do not share a cache by accident
     "cache_salt_mode": "global",
+    "temperature": "0",                         # strict replay samples greedily
+    "top_p": "1",
+    "top_k": "1",
+    "image_copy_variants": "false",             # copies of a workload send the recorded images
     "stream": "true",
     "strict_replay_openai_fast_path": "true",
     "max_retries": "0",                         # a failed request counts as failed
@@ -119,6 +123,9 @@ def resolve(argv: list, environ: dict) -> tuple:
         if total % processes:
             raise SystemExit(f"concurrency {total} is not a multiple of {processes} processes")
         args["concurrency"] = str(total // processes)
+        # Processes number their copies of a workload apart, so no two send the same image versions.
+        args.setdefault("image_copy_stride", str(processes))
+        args.setdefault("image_copy_offset", str(process))
     if "output_dir" in given:
         out = Path(given["output_dir"])
         args.setdefault("output_json", str(out / f"trie-results-{process}.json"))

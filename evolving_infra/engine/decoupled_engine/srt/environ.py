@@ -1592,6 +1592,9 @@ class Envs:
     # Opt-in, DSv4 host pools: the same SM copy for every HiCache write-through
     # (default off: those copies keep the staged copy-engine path).
     SGLANG_HICACHE_WRITE_BACK_SM_COPY = EnvBool(False)
+    # Limit concurrently schedulable KV relayout blocks on staged D2H writes.
+    # Zero keeps the full grid. Copy-engine transfers and host layout are unchanged.
+    SGLANG_HICACHE_D2H_MAX_RELAYOUT_BLOCKS = EnvInt(0)
     # Opt-in, --hicache-io-backend direct with --hicache-mem-layout
     # page_first_direct (MLA KV and DSA indexer host pools): HiCache
     # write-throughs use the kernel io backend's staged copy (SM relayout
@@ -1711,6 +1714,17 @@ class Envs:
     # ms. Every FINAL -> last READ -> DONE hop waits up to one interval, so the
     # old 50 ms default added up to ~150 ms per request to TTFT.
     SGLANG_SYMMETRIC_PD_PLANE_POLL_MS = EnvInt(5)
+    # Tests only: fault injection into the pull reader's READs (disaggregation/pull/importer.py).
+    # Each READ of an import fails with this probability, every attempt returning -2 without
+    # moving data, so the import fails after its retries. 0 (default): no injected failures.
+    SGLANG_TEST_PULL_READ_FAIL_RATE = EnvFloat(0.0)
+    # Diagnostics: every process that loads symmetric mode (the schedulers among them) writes all its
+    # Python threads' stacks to stderr on SIGUSR2. Off (default): SIGUSR2 keeps its default action.
+    SGLANG_FAULTHANDLER_SIGUSR2 = EnvBool(False)
+    # Tests only: each READ is submitted without waiting with this probability and reported as
+    # timed out (-1) with its in-flight batch as the transport fence, so the import is
+    # quarantined until the batch ends. 0 (default): no injected timeouts.
+    SGLANG_TEST_PULL_READ_TIMEOUT_RATE = EnvFloat(0.0)
     # Reader-side prefix reuse: match the D-leg prompt against the local radix
     # tree and import only the missing suffix (upstream PD's decode_prefix_len).
     SGLANG_SYMMETRIC_PD_IMPORT_PREFIX_REUSE = EnvBool(True)
@@ -2664,6 +2678,9 @@ class Envs:
     # separated presets ("all", "rng", "init", "off"), or SpecTpSyncSite slugs
     # and numbers, each negatable with a leading "-": "all,-dspark-plan,-dspark-draft".
     SGLANG_SPEC_TP_SYNC = EnvStr("all")
+
+    # Stage multimodal position offsets without synchronizing the draft stream.
+    SGLANG_SPEC_MROPE_DELTA_ASYNC_COPY = EnvBool(False)
     # Kill-switch for the draft-extend cuda graph. Draft extend then always runs
     # eager. Escape hatch for setups where the capture's memory pool costs more
     # than the graph saves (e.g. DeepEP MoE workspace captured at full dispatch
@@ -2675,6 +2692,48 @@ class Envs:
     # debugging). Correctness is unaffected; this only changes performance.
     SGLANG_ENABLE_SPLITKV_VERIFY = EnvBool(True)
     SGLANG_NGRAM_FORCE_GREEDY_VERIFY = EnvBool(False)
+    # DFlash2 tree verification (srt/speculative/pear_tree.py). "ddtree" verifies a
+    # best-first tree of N - 1 draft nodes (N = --speculative-num-draft-tokens) built on
+    # the selector lattice instead of the selector's single chain; empty keeps the chain.
+    SGLANG_PEAR_TREE = EnvStr("")
+    # Edge softmax temperature of the tree builder; it changes only which tree is proposed.
+    SGLANG_PEAR_TREE_TEMP = EnvFloat(1.0)
+    # Score tree edges with the calibration table of pear_tree_calib.py instead of the
+    # selector's softmax alone; it changes only which tree is proposed.
+    SGLANG_PEAR_TREE_CALIB = EnvBool(False)
+    # GDN layers of a tree verify: "snapshot" stores every node's state (stock Triton tree
+    # kernel), "a" runs the three-kernel tree verify and replays the accepted path at
+    # commit, "b" runs the persistent CUDA tree kernel that applies the commit at the next
+    # verify (at most 16 nodes, sm_90).
+    SGLANG_PEAR_TREE_GDN = EnvStr("snapshot")
+    # Read and write packed verify rows directly in PEAR GDN kernel B.
+    SGLANG_PEAR_GDN_PACKED_ROWS = EnvBool(False)
+    # Sampled requests in tree mode draw every node's token with the position-keyed
+    # exponential race (pear_keyed_sampler.py). Off: tree mode serves greedy requests only.
+    SGLANG_PEAR_KEYED_SAMPLER = EnvBool(False)
+    # Verify rows of one tree verify by batch size, "bs:rows;..." (rows "xK" = K per
+    # request; a batch takes the first entry with bs >= its size, the last one above).
+    # Nodes are kept by path score across the batch, every request keeps its root.
+    # Empty: every request verifies all N nodes.
+    SGLANG_PEAR_VERIFY_BUDGET = EnvStr("")
+    # Build FA3 suffix metadata for packed DDTree verify rows in one row kernel.
+    SGLANG_PEAR_FUSED_EXPAND_METADATA = EnvBool(False)
+    # Drafter block per request by batch size, "bs:len;..." (len 16, 12 or 8); empty: every
+    # request drafts the full block.
+    SGLANG_PEAR_DRAFT_LEN = EnvStr("")
+    # The target verify writes its logits in bf16; consumers other than the greedy
+    # argmax read their exact fp32 widening. Off: the verify writes fp32 logits.
+    SGLANG_PEAR_VERIFY_LOGITS_BF16 = EnvBool(False)
+    # FA3 tree-verify prefix call: build its scheduler metadata once per forward (first
+    # attention layer) instead of inside every attention layer. Off: every layer builds it.
+    SGLANG_PEAR_FA3_SCHED_ONCE = EnvBool(False)
+    SGLANG_PEAR_TREE_FUSED_SUFFIX = EnvBool(False)
+    SGLANG_PEAR_TREE_DIRECT_LOGITS = EnvBool(False)
+    # Directory to write the DFlash2 lattice of every decode step to (JSONL per rank 0,
+    # exact_replay.py's format); empty: no recording.
+    SGLANG_PEAR_LATTICE_DUMP = EnvStr("")
+    # The lattice recorder keeps every k-th decode step of each request.
+    SGLANG_PEAR_LATTICE_DUMP_EVERY = EnvInt(1)
 
     # ===================================================================
     # Multimodal processing
@@ -2719,6 +2778,29 @@ class Envs:
     # mamba pool ratio accordingly. Frees one resident slot per running request,
     # raising max_running_requests. Off = original locking + ratio (escape hatch).
     SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK = EnvBool(False)
+
+    # ===================================================================
+    # PEAR serving: GDN cache
+    # ===================================================================
+    # GDN (Mamba) cache rules of the unified radix tree
+    # (mem_cache/unified_cache/pear_gdn_policy.py): a state at every checkpoint
+    # interval and at each text's tail, evicted only with its KV; prefill
+    # chunks cut at checkpoints. Off keeps the engine's own GDN caching.
+    SGLANG_PEAR_GDN_CACHE = EnvBool(False)
+    # Use a contiguous device checkpoint and the CUDA copy engine for GDN D2H.
+    SGLANG_PEAR_GDN_STAGED_HOST_BACKUP = EnvBool(False)
+    # Token interval of the kept GDN checkpoints.
+    SGLANG_PEAR_GDN_CHECKPOINT_INTERVAL = EnvInt(8192)
+    # Device state pool: max_running_requests x 3 + cached texts x (average
+    # text length / interval + 1) slots, KV takes the rest. Unset keeps the
+    # engine's sizing (--mamba-full-memory-ratio).
+    SGLANG_PEAR_GDN_POOL_CACHED_TEXTS = EnvInt(None)
+    SGLANG_PEAR_GDN_POOL_AVG_TEXT_LEN = EnvInt(None)
+    # Host state pool: cached texts x (average text length / interval + 1)
+    # slots of --hicache-size, KV takes the rest. Unset keeps the split in
+    # proportion to the device pools. The length defaults to the device one.
+    SGLANG_PEAR_GDN_HOST_CACHED_TEXTS = EnvInt(None)
+    SGLANG_PEAR_GDN_HOST_AVG_TEXT_LEN = EnvInt(None)
 
     # ===================================================================
     # CUDA graphs and execution buffers
@@ -3226,6 +3308,44 @@ class Envs:
 
     # Qwen3.5 and GDN
     SGLANG_ENABLE_GDN_DECODE_FUSED_PROJ_CONV = EnvBool(True)
+
+    # ===================================================================
+    # PEAR serving: DFlash2 drafter and Qwen3.5 target kernels
+    # ===================================================================
+    # Drafter MLP projections (gate_up, down) on block-FP8 copies of their weights.
+    # Off keeps BF16.
+    SGLANG_PEAR_DRAFT_FP8 = EnvBool(False)
+    # Drafter attention projections (qkv, o) on block-FP8 copies of their weights.
+    # Off keeps BF16.
+    SGLANG_PEAR_DRAFT_FP8_ATTN = EnvBool(False)
+    # Batches of more rows than this keep the drafter projections in BF16 under
+    # SGLANG_PEAR_DRAFT_FP8 / _ATTN. On H100 at TP4 the block-FP8 projections are
+    # faster at every captured draft graph up to 640 rows and slower at 768 rows
+    # (48 requests with 16-token blocks).
+    SGLANG_PEAR_DRAFT_FP8_MAX_ROWS = EnvInt(640)
+    # DFlash2 candidates come from this many vocabulary ids (over all TP ranks;
+    # a multiple of the TP size) instead of the whole vocabulary: the first ids of
+    # SGLANG_PEAR_DRAFT_VOCAB_RANKING, split evenly over the ranks. Drafts only;
+    # the verify keeps the whole head. 0 keeps the whole vocabulary.
+    SGLANG_PEAR_DRAFT_VOCAB_SIZE = EnvInt(0)
+    # Ranking file of the draft vocabulary (JSON with always_ids and ranked_ids).
+    # Empty uses the bundled ranking from PEAR's explore outputs.
+    SGLANG_PEAR_DRAFT_VOCAB_RANKING = EnvStr("")
+    # The DFlash2 candidate head rows in block-scaled FP8 (128 x 128 blocks). Off
+    # keeps BF16.
+    SGLANG_PEAR_DRAFT_FP8_HEAD = EnvBool(False)
+    # Qwen3.5 full attention: q/k GemmaRMSNorm + RoPE in a kernel that handles
+    # several heads per program and leaves the output gate as a strided view of
+    # the projection output, for batches of SGLANG_PEAR_QK_NORM_ROPE_ROWS rows.
+    # Off keeps the one-head-per-program kernel that copies the gate.
+    SGLANG_PEAR_QK_NORM_ROPE_GATE_VIEW = EnvBool(False)
+    # "MIN:MAX" rows of the batches that take SGLANG_PEAR_QK_NORM_ROPE_GATE_VIEW.
+    SGLANG_PEAR_QK_NORM_ROPE_ROWS = EnvStr("1:1024")
+    # Qwen3.5 GDN layers project batches of at most 1024 rows with one GEMM over
+    # the stacked qkvz and ba weights. cuBLAS can sum it in another order than
+    # the two GEMMs (b and a at most row counts), so outputs can differ in their
+    # last bits, with the same error against the exact product. Off keeps two GEMMs.
+    SGLANG_PEAR_GDN_FUSED_IN_PROJ = EnvBool(False)
 
     # ===================================================================
     # Plugin system

@@ -1,0 +1,158 @@
+diff --git a/mooncake-integration/transfer_engine/transfer_engine_py.cpp b/mooncake-integration/transfer_engine/transfer_engine_py.cpp
+index 5542b61..074db16 100644
+--- a/mooncake-integration/transfer_engine/transfer_engine_py.cpp
++++ b/mooncake-integration/transfer_engine/transfer_engine_py.cpp
+@@ -17,6 +17,8 @@
+ #include <cassert>
+ #include <cstdlib>
+ #include <numeric>
++#include <chrono>
++#include <thread>
+ #include <fstream>
+ 
+ #include <pybind11/stl.h>
+@@ -571,6 +573,40 @@ int TransferEnginePy::transferSync(const char* target_hostname,
+     return -1;
+ }
+ 
++// Waits until no task of `batch_id` is still waiting or in flight, so the caller may
++// reuse the batch's local buffers. A batch reports FAILED as soon as one task fails;
++// its other tasks may still be moving data. False when a task timed out (its
++// transfer may still complete) or the deadline passed first.
++static bool waitBatchQuiescent(TransferEngine *engine, batch_id_t batch_id,
++                               int64_t deadline_ns) {
++    auto &batch_desc = *((Transport::BatchDesc *)(batch_id));
++    const size_t task_count = batch_desc.task_list.size();
++    while (true) {
++        bool busy = false;
++        for (size_t task_id = 0; task_id < task_count; ++task_id) {
++            Transport::TransferStatus task_status;
++            Status s = engine->getTransferStatus(batch_id, task_id, task_status);
++            if (!s.ok()) continue;
++            if (task_status.s == Transport::TransferStatusEnum::TIMEOUT) {
++                return false;
++            }
++            if (task_status.s == Transport::TransferStatusEnum::WAITING ||
++                task_status.s == Transport::TransferStatusEnum::PENDING) {
++                busy = true;
++                break;
++            }
++        }
++        if (!busy) return true;
++        if ((int64_t)getCurrentTimeInNano() > deadline_ns) return false;
++        std::this_thread::sleep_for(std::chrono::microseconds(200));
++    }
++}
++
++// The batch a timed-out synchronous transfer of this thread left behind (0: none): its
++// transfers may still be moving data, so it is not freed. The caller takes it with
++// take_retained_batch, polls batch_quiescent and frees it with free_retained_batch.
++static thread_local batch_id_t tl_retained_batch = 0;
++
+ int TransferEnginePy::batchTransferSync(
+     const char* target_hostname, std::vector<uintptr_t> buffers,
+     std::vector<uintptr_t> peer_buffer_addresses, std::vector<size_t> lengths,
+@@ -617,6 +653,9 @@ int TransferEnginePy::batchTransferSync(
+         entries.push_back(entry);
+     }
+ 
++    // -2: the last attempt failed and none of its tasks is moving data any more;
++    // -1: a failure without that proof (a timeout), the buffers may still be written.
++    bool quiescent = false;
+     for (int retry = 0; retry < max_retry; ++retry) {
+         auto batch_id = engine_->allocateBatchID(batch_size);
+         Status s =
+@@ -626,7 +665,17 @@ int TransferEnginePy::batchTransferSync(
+                       TransferMetadata::NotifyDesc{notify->name, notify->msg})
+                 : engine_->submitTransfer(batch_id, entries);
+         if (!s.ok()) {
+-            engine_->freeBatchID(batch_id);
++            // Tasks submitted before the failure may be moving data; wait for them
++            // before the caller may reuse its buffers (-2). A batch still moving data
++            // at the deadline is kept for the caller to take (-1), never freed.
++            const bool fenced = waitBatchQuiescent(
++                engine_.get(), batch_id,
++                start_ts + (int64_t)(transfer_timeout_nsec_ + total_length));
++            if (fenced) {
++                engine_->freeBatchID(batch_id);
++            } else {
++                tl_retained_batch = batch_id;
++            }
+             Status segment_status = engine_->CheckSegmentStatus(handle);
+             if (!segment_status.ok()) {
+                 LOG(WARNING)
+@@ -637,7 +686,7 @@ int TransferEnginePy::batchTransferSync(
+                 engine_->getMetadata()->removeSegmentDesc(target_hostname);
+                 handle_map_.erase(target_hostname);
+             }
+-            return -1;
++            return fenced ? -2 : -1;
+         }
+ 
+         TransferStatus status;
+@@ -650,11 +699,23 @@ int TransferEnginePy::batchTransferSync(
+                 engine_->freeBatchID(batch_id);
+                 return 0;
+             } else if (status.s == TransferStatusEnum::FAILED) {
++                quiescent = waitBatchQuiescent(
++                    engine_.get(), batch_id,
++                    start_ts + (int64_t)(transfer_timeout_nsec_ + total_length));
++                if (!quiescent) {
++                    // Some of its tasks still move data at the deadline: keep the
++                    // batch for the caller to take instead of freeing it.
++                    tl_retained_batch = batch_id;
++                    return -1;
++                }
+                 engine_->freeBatchID(batch_id);
+                 already_freed = true;
+                 completed = true;
+             } else if (status.s == TransferStatusEnum::TIMEOUT) {
+                 LOG(INFO) << "Sync data transfer timeout";
++                quiescent = false;
++                tl_retained_batch = batch_id;
++                already_freed = true;
+                 completed = true;
+             }
+             auto current_ts = getCurrentTimeInNano();
+@@ -667,13 +728,15 @@ int TransferEnginePy::batchTransferSync(
+                 // still waiting tasks) the batch_id may fail and cause memory
+                 // leak(a known issue).
+                 if (!already_freed) {
+-                    engine_->freeBatchID(batch_id);
++                    tl_retained_batch = batch_id;
++                    return -1;
+                 }
+-                return -1;
++                // Freed only after a quiescent failure; a timed-out batch is kept.
++                return quiescent ? -2 : -1;
+             }
+         }
+     }
+-    return -1;
++    return quiescent ? -2 : -1;
+ }
+ 
+ batch_id_t TransferEnginePy::batchTransferAsync(
+@@ -1321,6 +1384,22 @@ PYBIND11_MODULE(engine, m) {
+                  py::arg("transport_hint") = "")
+             .def("transfer_check_status",
+                  &TransferEnginePy::transferCheckStatus)
++            .def("take_retained_batch",
++                 [](TransferEnginePy &) {
++                     batch_id_t batch_id = tl_retained_batch;
++                     tl_retained_batch = 0;
++                     return batch_id;
++                 })
++            .def("batch_quiescent",
++                 [](TransferEnginePy &self, batch_id_t batch_id) {
++                     pybind11::gil_scoped_release release;
++                     return waitBatchQuiescent(self.getEngine().get(), batch_id, 0);
++                 })
++            .def("free_retained_batch",
++                 [](TransferEnginePy &self, batch_id_t batch_id) {
++                     pybind11::gil_scoped_release release;
++                     return self.getEngine()->freeBatchID(batch_id).ok();
++                 })
+             .def("write_bytes_to_buffer", &TransferEnginePy::writeBytesToBuffer)
+             .def("read_bytes_from_buffer",
+                  &TransferEnginePy::readBytesFromBuffer)

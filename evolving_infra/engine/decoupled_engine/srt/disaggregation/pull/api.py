@@ -7,7 +7,7 @@ from __future__ import annotations
 import enum
 import re
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Protocol, Sequence
+from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence
 
 
 class TransferState(enum.IntEnum):
@@ -65,6 +65,8 @@ class FinalMeta:
     # return echoes it so a flush, detach or restart invalidates old hints.
     # None preserves legacy owners and imports without a return directive.
     owner_cache_epoch: Optional[str] = None
+    # (prompt tokens represented, owner physical slot) of a page-aligned GDN state.
+    gdn_checkpoint: Optional[tuple[int, int]] = None
 
 
 def validate_attempt_id(attempt_id: Optional[int]) -> None:
@@ -195,6 +197,8 @@ class ImportMark:
     # Scheduler-owned, overwritten after preallocation/prefix locking; not a router hint.
     local_reuse_prefix_tokens: int = 0
     host_return: Optional[HostReturn] = None
+    # Local physical tracking slot held by the request throughout the FINAL read.
+    local_gdn_checkpoint_slot: Optional[int] = None
 
     def __post_init__(self) -> None:
         validate_attempt_id(self.attempt_id)
@@ -252,7 +256,16 @@ class ReaderPlane(Protocol):
 
     def failure_reason(self, transfer_id: int) -> Optional[str]: ...
 
-    def abort_import(self, transfer_id: int, reason: str) -> None: ...
+    def abort_import(self, transfer_id: int, reason: str) -> None:
+        """End the import ABORTED and wait until none of its READs is in flight."""
+
+    def request_abort(self, transfer_id: int, reason: str) -> None:
+        """End the import ABORTED without waiting; poll() reports ABORTED once none of
+        its READs is in flight."""
+
+    def stopping_reason(self, transfer_id: int) -> Optional[str]:
+        """The reason of a failure or abort requested while a READ of the import is in
+        flight (poll() still reports it in progress); None otherwise."""
 
     def abort_pending(self, mark: ImportMark, reason: str) -> None:
         """Cancel before destination allocation, notifying the source owner."""
@@ -263,11 +276,29 @@ class ReaderPlane(Protocol):
 
 
 class ReadNotQuiescentError(RuntimeError):
-    """A transport error without proof that submitted memory accesses stopped."""
+    """A transport error without proof that submitted memory accesses stopped.
+
+    ``fence``: the transport's handle of the accesses that may still be in flight (Mooncake: the
+    batch a timed-out READ left behind), which ReadEngine.fence_quiescent polls; None when the
+    transport keeps none."""
+
+    def __init__(self, message: str, fence: Any = None) -> None:
+        super().__init__(message)
+        self.fence = fence
+
+
+# ReadEngine.batch_read's return for a failed READ batch none of whose transfers still moves data
+# (the patched Mooncake waits for every task of a failed batch to end before it returns -2): the
+# pages may be read again or released.
+READ_FAILED_QUIESCENT = -2
 
 
 class ReadEngine(Protocol):
-    """Transport abstraction. Mooncake first, NIXL second."""
+    """Transport abstraction. Mooncake first, NIXL second.
+
+    An engine whose failed READs leave a fence on ReadNotQuiescentError also has
+    ``fence_quiescent(fence) -> bool`` and ``release_fence(fence)``; the reader's injected
+    timeouts (tests only) also use ``batch_read_async(...) -> fence or None``."""
 
     def register(self, ptr: int, nbytes: int, kind: str) -> None: ...  # kind: VRAM|DRAM
 

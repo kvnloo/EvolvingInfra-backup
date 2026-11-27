@@ -546,6 +546,31 @@ class GDNAttnBackend(MambaAttnBackendBase):
             )
         )
         self._use_strided_target_verify_qkv = False
+        # SGLANG_PEAR_TREE: the target's GDN layers verify DFlash2 trees.
+        self.pear_tree = None
+        if not model_runner.is_draft_worker:
+            from decoupled_engine.srt.speculative.pear_tree import tree_config
+
+            tree_cfg = tree_config()
+            if tree_cfg is not None:
+                from decoupled_engine.srt.runtime_context import get_spec
+                from decoupled_engine.srt.speculative.pear_tree_backend import (
+                    GDNTreeState,
+                )
+
+                self.pear_tree = GDNTreeState(
+                    self, tree_cfg, int(get_spec().speculative_num_draft_tokens)
+                )
+
+    def pear_tree_commit(self, **kwargs) -> None:
+        """Commit a tree verify's accepted paths (HybridLinearAttnBackend calls it)."""
+        assert self.pear_tree is not None
+        self.pear_tree.commit(**kwargs)
+
+    def pear_tree_claim_slots(self, reqs, req_pool_indices, *, extended: bool) -> None:
+        """Kernel B: drop the pending commits of slots a request did not leave here."""
+        if self.pear_tree is not None:
+            self.pear_tree.claim_slots(reqs, req_pool_indices, extended=extended)
 
     def init_forward_metadata_out_graph(
         self,
@@ -983,6 +1008,20 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 conv_states=conv_states,
                 ssm_states=ssm_states,
                 cache_indices=cache_indices,
+            )
+        if (
+            is_target_verify
+            and self.pear_tree is not None
+            and retrieve_next_token is not None
+        ):
+            return self.pear_tree.verify(
+                layer=layer,
+                forward_batch=forward_batch,
+                mixed_qkv=mixed_qkv,
+                a=a,
+                b=b,
+                metadata=forward_metadata,
+                layer_cache=mamba_cache_params,
             )
         if is_target_verify:
             assert isinstance(mamba_cache_params, MambaPool.SpeculativeState)

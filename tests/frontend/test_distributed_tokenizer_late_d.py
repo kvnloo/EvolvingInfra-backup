@@ -29,8 +29,9 @@ WINNER = (b'data: {"text":"a","output_ids":[5],"meta_info":{"completion_tokens":
 
 
 @asynccontextmanager
-async def harness(decoders):
-    """Fake P at /p and candidates /d0.. whose handlers are `decoders` (None = released)."""
+async def harness(decoders, router=None):
+    """Fake P at /p and candidates /d0.. whose handlers are `decoders` (None = released);
+    `router`: Backend routes beside /events (path -> handler)."""
     seen, events = [], []
 
     async def tokenize(req):
@@ -62,6 +63,8 @@ async def harness(decoders):
     for i in range(len(decoders)):
         app.router.add_post(f"/d{i}/generate", decode(i))
     app.router.add_post("/events", report)
+    for path, handler in (router or {}).items():
+        app.router.add_post(path, handler)
     async with TestServer(app) as upstream:
         base = str(upstream.make_url("/")).rstrip("/")
         targets = {base + "/p/generate": "test"}
@@ -293,6 +296,63 @@ def test_late_d_http_409_release_is_not_a_failure():
                     await asyncio.sleep(.005)
             cand = sorted((e["candidate"], e["state"]) for e in events if "candidate" in e)
             assert cand == [(1, "bound"), (3, "failed")]
+    asyncio.run(scenario())
+
+
+def test_a_candidate_ended_by_a_failed_import_is_bound_and_resumed_on_a_new_pair():
+    """The prefill admitted candidate 0, whose KV import then failed: its first event is
+    the engine's import-failure abort. It is the request's D-leg, so it is bound, the
+    migration query carries its abort message, and the request completes on a new pair."""
+    from evolving_infra.router.frontend.forward import IMPORT_FAILED_ABORT_PREFIX
+
+    message = IMPORT_FAILED_ABORT_PREFIX + "read_failed:rc=-2"
+    failed_import = (b'data: {"text":"","output_ids":[],"meta_info":{"completion_tokens":0,"finish_reason":'
+                     b'{"type":"abort","status_code":503,"message":"' + message.encode() + b'"}}}\n\n'
+                     b'data: [DONE]\n\n')
+    resumed = (b'data: {"text":"a","output_ids":[5],"meta_info":{"prompt_tokens":19,"cached_tokens":16,'
+               b'"completion_tokens":1}}\n\n'
+               b'data: {"text":"b","output_ids":[6],"meta_info":{"prompt_tokens":19,"cached_tokens":16,'
+               b'"completion_tokens":2,"finish_reason":{"type":"length"}}}\n\n'
+               b'data: [DONE]\n\n')
+    queries, placed = [], []
+
+    async def admitted(req):
+        value = await req.json()
+        response = web.StreamResponse(headers={"content-type": "text/event-stream"})
+        await response.prepare(req)
+        await response.write(failed_import if value["rid"] == "id" else resumed)
+        return response
+
+    async def migration(req):
+        query = await req.json()
+        queries.append(query)
+        return web.json_response({"migrating": query.get("abort_message", "").startswith(IMPORT_FAILED_ABORT_PREFIX)})
+
+    async def prepared(req):
+        desc = (await req.json())["prepared"]
+        placed.append(desc["request_id"])
+        base = str(req.url.origin())
+        target = lambda leg: {"transport": "sglang_generate", "endpoint": f"{base}/{leg}/generate",  # noqa: E731
+                              "config_id": "test"}
+        return web.json_response({
+            **identity(desc), "reservation_id": "reserved-" + desc["request_id"], "transfer_id": 78,
+            "prefill": {"target": target("p"), "kv_export": {"transfer_id": 78, "reader_addr": "tcp://d:10"},
+                        "pull_hint": None},
+            "decode": {"target": target("d0"), "kv_import": {"transfer_id": 78, "owner_addr": "tcp://p:10"}},
+            "callback": {"endpoint": base + "/events", "token": "test-secret"}})
+
+    async def scenario():
+        router = {"/migration": migration, "/prepared": prepared}
+        async with harness([admitted, None], router) as (service, api, base, seen, events):
+            info = (await api.post("/prepare", json=body(stream=True))).json()
+            response = await api.post("/forward_pd", json=late_plan(info, base, 2))
+            assert response.status_code == 200
+            assert queries == [{"reservation_id": "reserved-id", "abort_message": message}]
+            assert placed == ["m0-id"]
+            out = [line for line in response.content.split(b"\n") if line.startswith(b"data:")]
+            assert b'"output_ids":[5]' in out[0] and out[-1] == b"data: [DONE]"
+            cand = [(e["candidate"], e["state"]) for e in events if "candidate" in e]
+            assert cand == [(0, "bound")]
     asyncio.run(scenario())
 
 

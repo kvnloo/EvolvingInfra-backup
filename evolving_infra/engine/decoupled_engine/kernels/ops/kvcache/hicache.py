@@ -58,11 +58,15 @@ def _jit_hicache_module(*, element_size: int, unroll: int, block_quota: int) -> 
 def _jit_hicache_staged_module(
     *, element_size: int, unroll: int, block_quota: int
 ) -> Module:
+    max_blocks = envs.SGLANG_HICACHE_D2H_MAX_RELAYOUT_BLOCKS.get()
+    if not 0 <= max_blocks <= 2**31 - 1:
+        raise ValueError("SGLANG_HICACHE_D2H_MAX_RELAYOUT_BLOCKS must be between 0 and 2147483647")
     args = make_cpp_args(
         element_size,
         unroll,
         block_quota,
         1024,  # num_threads, kept for template compatibility
+        max_blocks,
     )
     return load_jit(
         "hicache_staged",

@@ -584,6 +584,13 @@ class MambaPool:
         so a slot never changes owner with a stale sibling row attached."""
         self._slot_siblings = [*self._slot_siblings, state]
 
+    def imported_materialized_state(self, physical_rows):
+        """Notify state attached to rows whose full GDN state arrived from prefill."""
+        for sibling in self._slot_siblings:
+            complete = getattr(sibling, "imported_materialized_state", None)
+            if complete is not None:
+                complete(physical_rows)
+
     @dataclass(frozen=True, kw_only=True)
     class State:
         conv: List[torch.Tensor]
@@ -943,7 +950,13 @@ class MambaPool:
                 # KDA verify kernel takes intermediate_states_buffer=None (skips the
                 # per-step write, CACHE_INTERMEDIATE_STATES=False) and the commit
                 # replays the ring into the checkpoint instead. This is the memory win.
-                if enable_linear_replayssm_spec:
+                # The tree GDN kernels "a" and "b" (srt/speculative/pear_tree_gdn*.py)
+                # store per-node commit inputs instead and never read these snapshots.
+                from decoupled_engine.srt.speculative.pear_tree import (
+                    skips_gdn_intermediate,
+                )
+
+                if enable_linear_replayssm_spec or skips_gdn_intermediate():
                     intermediate_ssm_state_cache = None
                 else:
                     intermediate_ssm_state_cache = torch.zeros(
@@ -1136,6 +1149,7 @@ class MambaPool:
         self.conv_shard_groups = getattr(cache_params.shape, "conv_shard_groups", None)
         self.conv_slice_axis = getattr(cache_params.shape, "conv_slice_axis", 0)
         self._warmup_fused_copy_slot_kernel()
+        self._warmup_fused_clear_slot_kernel()
 
     def get_device_pool_infos(self) -> tuple[DevicePoolInfo, ...]:
         """Checkpoint buffers for host transfer, excluding speculative work space."""
@@ -1194,6 +1208,33 @@ class MambaPool:
 
     def _should_fuse_slot_ops(self) -> bool:
         return self._conv_fuse_ok and not envs.SGLANG_DISABLE_FUSED_MAMBA_SLOT_OPS.get()
+
+    def _warmup_fused_clear_slot_kernel(self) -> None:
+        """Load the fused slot-clear kernel during pool initialization.
+
+        Its first launch loads the kernel and waits for the device. Without the
+        warmup that wait lands on the first admission that clears a slot, in
+        the scheduler loop behind the forward in flight. Under the PEAR GDN
+        cache rules (SGLANG_PEAR_GDN_CACHE) the pool clears the reserved
+        dummy slot 0 here instead.
+        """
+        from decoupled_engine.srt.mem_cache.unified_cache import pear_gdn_policy
+
+        if not pear_gdn_policy.enabled() or not self._should_fuse_slot_ops():
+            return
+        from decoupled_engine.srt.mem_cache.mamba_slot_fused import (
+            fused_clear_conv_slots,
+        )
+
+        started = time.perf_counter()
+        fused_clear_conv_slots(
+            self._conv_slot_desc,
+            torch.zeros(1, dtype=torch.int64, device=self.mamba_cache.conv[0].device),
+        )
+        logger.info(
+            "Warmed fused Mamba slot clear kernel in %.3f ms",
+            (time.perf_counter() - started) * 1000,
+        )
 
     def _warmup_fused_copy_slot_kernel(self) -> None:
         """Warm the cache-hit-only fused COW kernel during pool initialization."""
