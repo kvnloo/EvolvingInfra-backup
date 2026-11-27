@@ -367,3 +367,45 @@ def test_engine_abort_message_of_a_503_answer():
     assert engine_abort_message(b'{"error":"out of memory"}') is None
     assert engine_abort_message(b"not json, aborted by client") == "aborted by client"
     assert engine_abort_message(b"") is None
+
+
+@pytest.mark.parametrize(("admitted", "expected"), [(2, {"/d2/generate"}), (None, {"/d0/generate", "/d1/generate", "/d2/generate"})])
+def test_prepared_owner_confirmation_controls_actual_decode_uploads(admitted, expected):
+    async def scenario():
+        async def admission(req):
+            assert req.headers["Authorization"] == "Bearer test-secret"
+            assert await req.json() == {"reservation_id": "reserved-id"}
+            async with asyncio.timeout(1):
+                while not seen:
+                    await asyncio.sleep(.001)
+            assert [path for path, _ in seen] == ["/p/generate"]
+            return web.json_response({"candidate": admitted})
+
+        async with harness([None, None, winner(0)], {"/decode_admission": admission}) as (service, api, base, seen, events):
+            info = (await api.post("/prepare", json=body(stream=True))).json()
+            plan = late_plan(info, base, 3, default_idx=0)
+            plan["prefill"]["late_d"]["defer_body_ms"] = 1000
+            response = await api.post("/forward_pd", json=plan)
+            assert response.status_code == 200 and response.content == b"".join(WINNER)
+            assert {path for path, _ in seen if path != "/p/generate"} == expected
+            assert len(seen) == len(expected)+1
+            async with asyncio.timeout(2):
+                while service.pd_exchanges:
+                    await asyncio.sleep(.005)
+            assert service.upload_bytes == 0
+            assert [(e["candidate"],e["state"]) for e in events if "candidate" in e] == [(2, "bound")]
+    asyncio.run(scenario())
+
+
+def test_rejected_prepared_admission_sends_no_decode_body():
+    async def scenario():
+        async def reject(req):
+            return web.json_response({"error": "execution cancelled"}, status=400)
+        async with harness([None, winner(0)], {"/decode_admission": reject}) as (service, api, base, seen, events):
+            info = (await api.post("/prepare", json=body(stream=True))).json()
+            plan = late_plan(info, base, 2)
+            plan["prefill"]["late_d"]["defer_body_ms"] = 1000
+            response = await api.post("/forward_pd", json=plan)
+            assert response.status_code == 502
+            assert [path for path, _ in seen if path != "/p/generate"] == []
+    asyncio.run(scenario())

@@ -499,7 +499,8 @@ class PDForward:
             if self.plan.prefill.pull_hint is not None:
                 p["kv_pull_hint"] = self.plan.prefill.pull_hint
             if self.plan.prefill.late_d is not None:
-                p["late_d"] = self.plan.prefill.late_d
+                p["late_d"] = {key: value for key, value in self.plan.prefill.late_d.items()
+                               if key != "defer_body_ms"}
             if self.plan.prefill.kv_session is not None:
                 p["kv_session"] = self.plan.prefill.kv_session.model_dump()
             if self.plan.decode_candidates is not None:
@@ -668,8 +669,41 @@ class PDForward:
         if response is not None:
             response.close()
 
+    async def decode_candidate_indices(self):
+        """Ask the router for the prefill owner's final before uploading any decode input."""
+        candidates = range(len(self.plan.decode_candidates))
+        wait_ms = self.plan.prefill.late_d.get("defer_body_ms")
+        if wait_ms is None or len(candidates) == 1:
+            return candidates
+        # The prefill upload runs concurrently. The control response is small
+        # and belongs to the execution already authenticated by the claim.
+        try:
+            async with asyncio.timeout(wait_ms / 1000 + self.service.config.callback_timeout_seconds):
+                async with self.service.client.post(
+                    backend_url(self.plan, "decode_admission"), json={"reservation_id": self.plan.reservation_id},
+                    headers={"Authorization": "Bearer " + self.plan.callback.token}, allow_redirects=False,
+                ) as response:
+                    if 500 <= response.status < 600:
+                        return candidates
+                    if response.status != 200:
+                        raise ProtocolError(502, "PD_ADMISSION_REJECTED", "Router rejected decode admission")
+                    result = orjson.loads(await response.read())
+        except (aiohttp.ClientError, TimeoutError):
+            # The owner still sends ADMIT/RELEASE when the callback link is
+            # lost. Each candidate is posted at most once in this fallback.
+            return candidates
+        except orjson.JSONDecodeError as exc:
+            raise ProtocolError(502, "PD_ADMISSION_INVALID", "Invalid decode admission response") from exc
+        if isinstance(result, dict) and "candidate" in result:
+            index = result["candidate"]
+            if index is None:
+                return candidates
+            if type(index) is int and index in candidates:
+                return (index,)
+        raise ProtocolError(502, "PD_ADMISSION_INVALID", "Invalid decode candidate in admission response")
+
     async def submit_candidates(self):
-        """Send every late-D candidate's D-leg and return the admitted one's response.
+        """Send the selected candidate uploads and return the admitted one's response.
 
         The first candidate whose first event is generation output is the
         request's D-leg ("bound" for it, then "uploaded" for the decode leg).
@@ -684,9 +718,13 @@ class PDForward:
             ProtocolError: No candidate was admitted (terminal decode evidence
                 when every candidate answered).
         """
+        indices = await self.decode_candidate_indices()
+        if len(indices) < len(self.plan.decode_candidates):
+            for i in range(len(self.plan.decode_candidates)):
+                if i not in indices:
+                    await self.uploads[f"decode#{i}"].aclose()
         self.started.add("decode")
-        tasks = [asyncio.create_task(self.candidate(i))
-                 for i in range(len(self.plan.decode_candidates))]
+        tasks = [asyncio.create_task(self.candidate(i)) for i in indices]
         self.candidate_tasks = tasks
         pending = set(tasks)
         answered = True

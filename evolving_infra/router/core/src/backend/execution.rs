@@ -906,6 +906,9 @@ impl Executions {
                 plan["prefill"]["kv_export"] = l.kv_export.clone();
                 plan["prefill"]["late_d"] =
                     crate::late_bind::sym_prefill_field(epoch, k, entry.default_idx);
+                if let Some(ms) = l.late.config().defer_body_ms.filter(|_| k > 1) {
+                    plan["prefill"]["late_d"]["defer_body_ms"] = json!(ms);
+                }
                 plan["decode"] = json!({
                     "target": prepared_target(&entry.candidates[entry.default_idx].url, config_id),
                     "kv_import": l.imports[entry.default_idx],
@@ -1296,6 +1299,37 @@ impl Executions {
         }
         self.migration_status(reservation, token)
     }
+    /// Validate the tokenizer's claim and borrow its admission signal without
+    /// holding the execution registry lock across a network wait.
+    pub fn decode_admission_entry(
+        &self,
+        reservation: &str,
+        token: &str,
+    ) -> Result<(Arc<crate::late_bind::LateEntry>, Duration), String> {
+        let records = self.records.lock();
+        let x = records.active.get(reservation).ok_or("unknown execution")?;
+        if x.token != token || !x.claimed {
+            return Err("invalid credentials or unclaimed execution".into());
+        }
+        if x.terminal[1]
+            || x.states
+                .iter()
+                .any(|s| matches!(s, LegState::Cancelled | LegState::Failed))
+        {
+            return Err("execution cannot submit a decode leg".into());
+        }
+        let l = x
+            .late
+            .as_ref()
+            .ok_or("execution has no late decode candidates")?;
+        let ms = l
+            .late
+            .config()
+            .defer_body_ms
+            .ok_or("deferred decode is disabled")?;
+        Ok((Arc::clone(l.guard.entry()), Duration::from_millis(ms)))
+    }
+
     /// Whether an execution's D-leg was aborted by [`Self::migrate_decode`] or
     /// moved by [`Self::migrate_failed_import`].
     ///
@@ -2167,6 +2201,7 @@ mod tests {
             LateDecodeConfig {
                 mode: LateDecodeMode::Choose,
                 rule: Some(LateDecodeRule::FitReq),
+                defer_body_ms: Some(1000),
                 fit_capacity_tokens: Some(1_000_000),
                 ..LateDecodeConfig::default()
             },
@@ -2198,6 +2233,20 @@ mod tests {
             });
         }
         (e, s, late, ws)
+    }
+
+    #[test]
+    fn prepared_admission_requires_a_live_claim_and_its_credential() {
+        let (e, _, _, _) = late_fixture();
+        assert!(e.decode_admission_entry("r", "secret").is_err());
+        e.event(&ev(Leg::Prefill, LegState::Claimed), "secret")
+            .unwrap();
+        assert!(e.decode_admission_entry("r", "wrong").is_err());
+        let (entry, limit) = e.decode_admission_entry("r", "secret").unwrap();
+        assert_eq!(entry.admitted(), None);
+        assert_eq!(limit, Duration::from_secs(1));
+        e.cancel("r", "secret").unwrap();
+        assert!(e.decode_admission_entry("r", "secret").is_err());
     }
 
     fn cand(idx: usize, state: LegState) -> ExecutionEvent {

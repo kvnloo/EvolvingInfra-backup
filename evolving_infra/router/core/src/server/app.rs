@@ -170,6 +170,10 @@ pub fn build_router(ctx: Arc<AppContext>) -> Router {
             post(crate::server::routes::prepared::event),
         )
         .route(
+            "/symmetric_pd/decode_admission",
+            post(crate::server::routes::prepared::decode_admission),
+        )
+        .route(
             "/symmetric_pd/cancel",
             post(crate::server::routes::prepared::cancel),
         )

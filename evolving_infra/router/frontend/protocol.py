@@ -177,6 +177,8 @@ class ForwardPD(Release):
         if type(self.prefill.late_d.get("k")) is not int or self.prefill.late_d["k"] != k:
             raise ValueError("late_d.k differs from the candidate count")
         late = self.prefill.late_d
+        if "defer_body_ms" in late and not (_uint_below(late["defer_body_ms"], 2**64) and late["defer_body_ms"] > 0):
+            raise ValueError("defer_body_ms must be a positive integer")
         if not (_uint_below(late.get("v"), 2**8) and type(late.get("mode")) is str
                 and _uint_below(late.get("router_epoch"), 2**32)
                 and _uint_below(late.get("default_idx"), k)

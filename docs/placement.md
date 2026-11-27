@@ -117,6 +117,13 @@ body to that reader. A single candidate gets the body immediately. If the final 
 N ms the router sends the body to the eligible candidates. The owner's existing ADMIT and
 RELEASE messages match these bodies even when the control reaches the reader first.
 
+For prepared requests the complete input stays at the distributed tokenizer. The router includes
+`defer_body_ms` in the prefill plan. After the tokenizer claims the plan it sends the prefill
+body and waits on `POST /symmetric_pd/decode_admission` using its execution credential.
+The router returns the candidate confirmed by the prefill worker, and the tokenizer sends
+that candidate its decode body. A missing confirmation or an unavailable callback link falls
+back to the original candidate list. A rejected execution sends no decode body.
+
 ## Request paths
 
 - **Prepared path** (the benchmarks). The client sends the request to a frontend, which

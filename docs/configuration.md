@@ -113,7 +113,7 @@ that is given wins.
 
 | Flag | Description |
 |---|---|
-| `--symmetric-pd-defer-decode-body-ms N` | For proxied symmetric late decode choice, send the prompt to the reader the prefill worker confirms. After N ms without confirmation the router sends to eligible candidates so the prefill worker's fallback can finish. Omit the flag for eager delivery. Set N below the engine's early-control retention time. |
+| `--symmetric-pd-defer-decode-body-ms N` | Send the prompt to the decode worker the prefill worker confirms. For prepared requests the distributed tokenizer waits on the router’s authenticated decode admission endpoint before it uploads the body. After N ms without confirmation, eligible candidates can receive the original upload. Omit the flag for eager delivery. Set N below the engine's early-control retention time. |
 | `--copy-price X\|auto` | Price per fetched token of the second copy a KV fetch creates (default 4.6). `auto` measures it while serving; `--copy-price-min`, `-max` and `-fallback` bound it and give the value before the first measurement. |
 | `--prefill-rate-tokens-per-s R\|auto` | Prefill tokens one P computes per second, which turns wait and fetch time into tokens (default 13500). `auto` measures it. |
 | `--fetch-fixed-ms N`, `--fetch-ms-per-100k-tokens N` | Time of one KV fetch: a fixed part (default 450 ms) and a part per 100k fetched tokens (default 100 ms). |

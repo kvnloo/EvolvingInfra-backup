@@ -786,6 +786,8 @@ impl LateEntry {
     pub async fn wait_admitted(&self) -> usize {
         loop {
             let ready = self.admission_ready.notified();
+            tokio::pin!(ready);
+            ready.as_mut().enable();
             if let Some(index) = self.admitted() {
                 return index;
             }
@@ -1687,7 +1689,7 @@ impl LateBind {
         if let Some(hook) = entry.session.as_ref().filter(|_| mismatch) {
             hook.candidate(&entry.candidates[admitted].url);
         }
-        entry.admission_ready.notify_one();
+        entry.admission_ready.notify_waiters();
         tracing::info!(
             target: LOG_TARGET,
             rid = entry.rid.as_deref().unwrap_or("-"),

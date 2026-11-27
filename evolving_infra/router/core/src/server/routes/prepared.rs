@@ -234,6 +234,30 @@ pub async fn event(
 pub struct CancelRequest {
     reservation_id: String,
 }
+/// Wait for the prefill owner's actual committed candidate. A timeout lets
+/// the tokenizer fall back to its original candidate set; cancellation never does.
+pub async fn decode_admission(
+    State(ctx): State<Arc<AppContext>>,
+    headers: HeaderMap,
+    Json(req): Json<CancelRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let token = bearer(&headers)?;
+    let entry = || {
+        ctx.executions
+            .decode_admission_entry(&req.reservation_id, token)
+            .map_err(ApiError::BadRequest)
+    };
+    let (late, limit) = entry()?;
+    let admitted = tokio::time::timeout(limit, late.wait_admitted()).await.ok();
+    // A role drain, prefill failure or cancellation may have ended the execution.
+    entry()?;
+    let admitted = admitted.or_else(|| late.admitted());
+    tracing::info!(target: crate::late_bind::LOG_TARGET, rid = late.rid.as_deref().unwrap_or("-"),
+        room = late.key, candidates = late.k(), ?admitted,
+        "late_d prepared decode admission");
+    Ok(Json(json!({"candidate": admitted})))
+}
+
 /// Request cancellation of a prepared execution and dispatch engine aborts.
 ///
 /// # Inputs
