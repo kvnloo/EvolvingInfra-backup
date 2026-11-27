@@ -69,8 +69,12 @@ def dockerfile_image(context: Path) -> modal.Image:
     return image
 
 
+runtime_image = dockerfile_image(CONTEXT)
+if LOCAL and (router_binary := os.environ.get("PEAR_ROUTER_BINARY")):
+    runtime_image = runtime_image.add_local_file(router_binary, "/usr/local/bin/sgl-router", copy=True)
+
 image = (
-    dockerfile_image(CONTEXT)
+    runtime_image
     .entrypoint([])
     .env({
         # Modal's container runtime: Mooncake busy-polls its completion queues and registers GPU memory

@@ -150,6 +150,10 @@ m run --detach examples/modal/pear_app.py::plan --file examples/modal/plans/pear
 They read the request files and replay workloads the PEAR study put on `pear-specdec-runs`
 (`/runs/pear-serve/stack/requests/`, `/runs/pear-serve/replay/workloads-20261124/`).
 
+To benchmark a Rust router change on an existing PEAR image, set `PEAR_ROUTER_BINARY` to
+the executable release build of `sgl-router` and keep the original `PEAR_IMAGE_CONTEXT`.
+Modal copies the executable to `/usr/local/bin/sgl-router` in an additional image layer.
+
 The image is `docker/Dockerfile` built as one Modal layer per section: the lines before its engine
 section (dependencies, FlashInfer, Mooncake, rdma-core, router) on the base image, then the engine,
 the services and the replay client each as a layer of its own, so a change to the engine's code
