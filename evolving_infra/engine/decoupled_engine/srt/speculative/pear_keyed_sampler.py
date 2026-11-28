@@ -376,6 +376,36 @@ def sample_rows(
             send = logits.contiguous()
             received = torch.empty_like(send)
             tp_group.all_to_all_single(received.view(-1), send.view(-1))
+            from decoupled_engine.srt.environ import envs
+
+            if (
+                logits.is_cuda
+                and logits.dtype == torch.bfloat16
+                and sampling_info.temperatures.dtype == torch.float32
+                and sampling_info.need_top_p_sampling
+                and not sampling_info.need_top_k_sampling
+                and rows_per_rank <= chunk_rows
+                and envs.SGLANG_PEAR_TP_FUSE_VOCAB_SCALE.get()
+            ):
+                from decoupled_engine.kernels.ops.sampling.pear_vocab_rows import scaled_owner_rows
+
+                from decoupled_engine.srt.speculative.dflash_utils import _dflash_top_p_renorm_prob
+
+                r = req_of_row.to(torch.int64)
+                if r.numel():
+                    scaled = scaled_owner_rows(
+                        received, sampling_info.temperatures.view(-1)[r],
+                        rows_per_rank, r.numel(), tp_group.world_size,
+                    )
+                    probs = _dflash_top_p_renorm_prob(
+                        torch.softmax(scaled, dim=-1), sampling_info.top_ps.view(-1)[r]
+                    )
+                    draws = keyed_sample(
+                        probs.unsqueeze(1), seeds.view(-1)[r], positions.reshape(-1, 1)
+                    ).flatten()
+                else:
+                    draws = logits.new_empty(0, dtype=torch.int64)
+                return _share_tp_row_draws(draws, rows_per_rank, total_rows, tp_group)
             logits = (
                 received.view(tp_group.world_size, rows_per_rank, send.shape[1])
                 .transpose(0, 1)
@@ -414,11 +444,15 @@ def sample_rows(
         greedy = top_ks <= 1
         draws = torch.where(greedy, torch.argmax(logits, dim=-1), draws)
     if tp_group is not None:
-        # Contiguous row blocks keep rank order equal to the original verify order.
-        # Empty and short last blocks still enter the same fixed-size collective.
-        if rows < rows_per_rank:
-            draws = torch.nn.functional.pad(draws, (0, rows_per_rank - rows))
-        gathered = draws.new_empty(rows_per_rank * tp_group.world_size)
-        tp_group.all_gather_into_tensor(gathered, draws)
-        return gathered[:total_rows]
+        return _share_tp_row_draws(draws, rows_per_rank, total_rows, tp_group)
     return draws
+
+
+def _share_tp_row_draws(draws, rows_per_rank, total_rows, tp_group):
+    # Contiguous row blocks keep rank order equal to the original verify order.
+    # Empty and short last blocks still enter the same fixed-size collective.
+    if draws.numel() < rows_per_rank:
+        draws = torch.nn.functional.pad(draws, (0, rows_per_rank - draws.numel()))
+    gathered = draws.new_empty(rows_per_rank * tp_group.world_size)
+    tp_group.all_gather_into_tensor(gathered, draws)
+    return gathered[:total_rows]

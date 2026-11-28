@@ -629,6 +629,24 @@ def test_verify_vocab_shard_stages_into_the_existing_graph_buffer(monkeypatch):
     assert stage(processor, logits, head, buffer) is None
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA Triton")
+@pytest.mark.parametrize("valid_rows", [0, 1, 7, 14])
+def test_tempered_owner_rows_preserve_vocabulary_order_and_division(valid_rows):
+    from decoupled_engine.kernels.ops.sampling.pear_vocab_rows import scaled_owner_rows
+
+    world_size, owned_rows, shard_width = 4, 14, 137
+    generator = torch.Generator(device="cuda").manual_seed(4723)
+    received = torch.randn(
+        (world_size * owned_rows, shard_width), dtype=torch.bfloat16,
+        device="cuda", generator=generator,
+    )
+    temperatures = torch.linspace(0.61, 1.6, owned_rows, device="cuda")[:valid_rows]
+    dense = received.view(world_size, owned_rows, shard_width).transpose(0, 1).reshape(owned_rows, -1)
+    expected = dense[:valid_rows].float() / temperatures[:, None]
+    actual = scaled_owner_rows(received, temperatures, owned_rows, valid_rows, world_size)
+    assert torch.equal(actual, expected)
+
+
 def test_verify_vocab_fallback_for_requests_that_consume_full_logits():
     from types import SimpleNamespace
 

@@ -2723,6 +2723,8 @@ class Envs:
     # Exchange full-vocabulary rows only with their sampling rank in eligible
     # BF16 target-verify graphs. Off keeps the replicated target logits.
     SGLANG_PEAR_TP_SAMPLE_VOCAB_ALL_TO_ALL = EnvBool(False)
+    # Fuse the BF16 vocabulary rearrangement and FP32 temperature division after TP exchange.
+    SGLANG_PEAR_TP_FUSE_VOCAB_SCALE = EnvBool(False)
     # Check the first N actual row/vocab-sharded tree predictions against a full
     # logits gather on every TP rank. Zero disables these synchronous checks.
     SGLANG_PEAR_TP_SAMPLE_CHECK_STEPS = EnvInt(0)
