@@ -617,6 +617,7 @@ class MHATokenToKVPoolHost(HostKVCache):
             elif self.layout == "page_first":
                 if self.can_use_write_back_jit:
                     jit_transfer_hicache_all_layer_staged_lf_pf(
+                        target_dma_tracker=getattr(self, "pear_result_publisher", None),
                         k_ptr_src=device_k_data_ptrs,
                         v_ptr_src=device_v_data_ptrs,
                         src_indices=device_indices,

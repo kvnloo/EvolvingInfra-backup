@@ -197,7 +197,7 @@ struct HiCacheStagedWriteBackKernel {
       const tvm::ffi::TensorView page_indices_src,
       const tvm::ffi::TensorView k_ptr_src,
       const tvm::ffi::TensorView v_ptr_src,
-      const int64_t page_size) {
+      const int64_t page_size, cudaEvent_t dma_begin = nullptr) {
     using namespace host;
 
     auto T = SymbolicSize{"num_tokens"};
@@ -271,6 +271,11 @@ struct HiCacheStagedWriteBackKernel {
         params, P.unwrap(), N.unwrap(), page_size, use_int32, device, kMaxRelayoutBlocks);
 
     auto stream = LaunchKernel::resolve_device(device);
+    // This marker is downstream of the relayout kernel and immediately before
+    // the target page transfers on the same CUDA stream.
+    if (dma_begin != nullptr) {
+      RuntimeDeviceCheck(cudaEventRecord(dma_begin, stream));
+    }
     const int64_t* dst_indices_ptr = static_cast<const int64_t*>(dst_indices_cpu.data_ptr());
     if constexpr (kIsMLA) {
       if (!try_copy_page_first_pages_batch(
@@ -313,6 +318,22 @@ struct HiCacheStagedWriteBackKernel {
         k_ptr_src,
         v_ptr_src,
         page_size);
+  }
+
+  static void run_all_lf_pf_staged_tracked(
+      const tvm::ffi::TensorView k_cache_dst,
+      const tvm::ffi::TensorView v_cache_dst,
+      const tvm::ffi::TensorView dst_indices_cpu,
+      const tvm::ffi::TensorView staging_k,
+      const tvm::ffi::TensorView staging_v,
+      const tvm::ffi::TensorView page_indices_src,
+      const tvm::ffi::TensorView k_ptr_src,
+      const tvm::ffi::TensorView v_ptr_src,
+      const int64_t page_size, const int64_t dma_begin) {
+    run_staged_impl<false>(
+        k_cache_dst, v_cache_dst, dst_indices_cpu, staging_k, staging_v,
+        page_indices_src, k_ptr_src, v_ptr_src, page_size,
+        reinterpret_cast<cudaEvent_t>(static_cast<uintptr_t>(dma_begin)));
   }
 
   static void run_all_mla_lf_pf_staged(

@@ -27,6 +27,7 @@ from decoupled_engine.srt.utils.common import async_d2h as _async_d2h
 if TYPE_CHECKING:
     from decoupled_engine.srt.managers.async_d2h_copy_worker import HostCopyDone
     from decoupled_engine.srt.managers.auxiliary_output import HostAuxiliaryOutput
+    from decoupled_engine.srt.managers.scheduler_components.pear_result_publication import HostPublication
     from decoupled_engine.srt.managers.scheduler import GenerationBatchResult
     from decoupled_engine.srt.mem_cache.kv_loc_plan import KVLocPlan
     from decoupled_engine.srt.observability.forward_pass_metrics import (
@@ -187,6 +188,7 @@ class GenerationBatchResult:
     fpm_scheduled_requests: Optional[ScheduledRequestMetrics] = None
 
     auxiliary_host_output: Optional[HostAuxiliaryOutput] = None
+    pear_host_publication: Optional[HostPublication] = None
 
     @property
     def has_sampled_token_ids(self) -> bool:
@@ -280,10 +282,17 @@ class GenerationBatchResult:
             self.logits_output.hidden_states = _async_d2h(
                 self.logits_output.hidden_states
             )
-        self.next_token_ids = _async_d2h(self.next_token_ids)
-
-        if self.accept_lens is not None:
-            self.accept_lens = _async_d2h(self.accept_lens)
+        if self.pear_host_publication is None:
+            self.next_token_ids = _async_d2h(self.next_token_ids)
+            if self.accept_lens is not None:
+                self.accept_lens = _async_d2h(self.accept_lens)
+        else:
+            # The scheduler has already fenced the full forward on this stream.
+            # copy_done must cover both that fence and the independent stores.
+            publication = self.pear_host_publication
+            torch.cuda.current_stream().wait_event(publication.ready)
+            self.next_token_ids = publication.ids
+            self.accept_lens = publication.lengths
 
         if self.block_accept_lens is not None:
             self.block_accept_lens = _async_d2h(self.block_accept_lens)

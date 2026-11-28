@@ -1865,6 +1865,12 @@ class Scheduler(
                 "using async D2H copy worker to preserve overlap scheduling."
             )
 
+        min_mib = envs.SGLANG_PEAR_EARLY_RESULT_D2H_MIN_MIB.get()
+        if min_mib > 0 and not self.enable_async_d2h_copy and is_cuda() and get_parallel().pp_size == 1:
+            from decoupled_engine.srt.managers.scheduler_components.pear_result_publication import configure_pear_result_publication
+
+            configure_pear_result_publication(self, min_mib, get_parallel().tp_rank)
+
         self.batch_record_buf = [None] * 2
         self.batch_record_ct = 0
 
@@ -2124,6 +2130,9 @@ class Scheduler(
             self.peer_kv_servicer.close()
         if self.hisparse_coordinator is not None:
             self.hisparse_coordinator.destroy()
+        publication = getattr(self.draft_worker, "pear_result_publisher", None)
+        if publication is not None:
+            publication.close()
         self.tree_cache.release_host_resources()
         if self.decode_offload_manager is not None:
             self.decode_offload_manager.release_host_resources()

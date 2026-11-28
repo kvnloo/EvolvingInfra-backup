@@ -80,6 +80,10 @@ def _jit_hicache_staged_module(
                 f"&HiCacheStagedWriteBackKernel<{args}>::run_all_lf_pf_staged",
             ),
             (
+                "launch_all_lf_pf_staged_tracked",
+                f"&HiCacheStagedWriteBackKernel<{args}>::run_all_lf_pf_staged_tracked",
+            ),
+            (
                 "launch_all_mla_lf_pf_staged",
                 f"&HiCacheStagedWriteBackKernel<{args}>::run_all_mla_lf_pf_staged",
             ),
@@ -422,6 +426,7 @@ def transfer_hicache_all_layer_staged_lf_pf(
     dst_v: torch.Tensor,
     *,
     page_size: int,
+    target_dma_tracker=None,
     element_size: int | None = None,
     unroll: int | None = None,
     block_quota: int | None = None,
@@ -444,7 +449,14 @@ def transfer_hicache_all_layer_staged_lf_pf(
     for page_begin in range(0, src_page_indices.numel(), staging_page_capacity):
         chunk_pages = min(staging_page_capacity, src_page_indices.numel() - page_begin)
         chunk_tokens = chunk_pages * page_size
-        module.launch_all_lf_pf_staged(
+        window = None
+        launch = module.launch_all_lf_pf_staged
+        if target_dma_tracker is not None:
+            nbytes = chunk_tokens * (staging_k[0].numel() + staging_v[0].numel()) * staging_k.element_size()
+            window = target_dma_tracker.reserve_dma(nbytes)
+            if window is not None:
+                launch = module.launch_all_lf_pf_staged_tracked
+        launch(
             dst_k,
             dst_v,
             dst_indices[
@@ -456,7 +468,11 @@ def transfer_hicache_all_layer_staged_lf_pf(
             k_ptr_src,
             v_ptr_src,
             page_size,
+            *((window.begin.cuda_event,) if window is not None else ()),
         )
+        if window is not None:
+            target_dma_tracker.submit_dma(window)
+
 
 
 @debug_kernel_api

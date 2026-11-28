@@ -2806,6 +2806,9 @@ class Envs:
     # interval and at each text's tail, evicted only with its KV; prefill
     # chunks cut at checkpoints. Off keeps the engine's own GDN caching.
     SGLANG_PEAR_GDN_CACHE = EnvBool(False)
+    # During a target KV DMA of at least this many MiB, publish PEAR's two
+    # acceptance tensors to pinned host memory using an independent SM kernel.
+    SGLANG_PEAR_EARLY_RESULT_D2H_MIN_MIB = EnvInt(0)
     # Use a contiguous device checkpoint and the CUDA copy engine for GDN D2H.
     SGLANG_PEAR_GDN_STAGED_HOST_BACKUP = EnvBool(False)
     # Token interval of the kept GDN checkpoints.

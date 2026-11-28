@@ -676,6 +676,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._tree_eager: Optional[dict] = None
         self._tree_acc: List[dict] = []
         self._tree_acc_slot = 0
+        self.pear_result_publisher = None
         self._tree_kv: Optional[_ptree.PathKVCommitter] = None
         self._keyed_seeds: Optional[_pks.SeedTable] = None
         self._tp_sample_min_rows = envs.SGLANG_PEAR_TP_SAMPLE_MIN_ROWS.get()
@@ -765,7 +766,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             ]
         slot = self._tree_acc_slot
         self._tree_acc_slot = (slot + 1) % 2
-        return _ptree.slice_buffers(self._tree_acc[slot], bs)
+        buffers = _ptree.slice_buffers(self._tree_acc[slot], bs)
+        if self.pear_result_publisher is not None:
+            self.pear_result_publisher.before_accept(buffers["out_tokens"])
+        return buffers
 
     def _tree_claim_slots(self, batch: ScheduleBatch, *, extended: bool) -> None:
         """Kernel B keeps a pending commit per mamba slot. An extend writes a fresh state
@@ -3384,6 +3388,7 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         candidates = draft_tokens
         tree_acc = None
+        host_publication = None
         if tree_step is not None:
             # Draw the target's token after every node, keep the longest root path whose
             # tokens match their parents' draws, and move its K/V to its positions' slots.
@@ -3424,6 +3429,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             commit_lens = tree_acc["commit_lens"]
             bonus = tree_acc["bonus"]
             out_tokens = tree_acc["out_tokens"]
+            if self.pear_result_publisher is not None:
+                host_publication = self.pear_result_publisher.after_accept(out_tokens, commit_lens)
             new_seq_lens = tree_acc["new_seq_lens"]
             if self._tree_kv is None:
                 self._tree_kv = _ptree.PathKVCommitter(
@@ -3545,6 +3552,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             logits_output=logits_output,
             next_token_ids=out_tokens.reshape(-1),
             accept_lens=commit_lens,
+            pear_host_publication=host_publication,
             can_run_cuda_graph=can_run_cuda_graph,
             next_draft_input=next_draft_input,
             speculative_num_draft_tokens=int(self.block_size),

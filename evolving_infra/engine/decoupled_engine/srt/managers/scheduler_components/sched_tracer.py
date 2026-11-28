@@ -78,6 +78,8 @@ class IterTraceRecord(msgspec.Struct, gc=False):
     load_stall_gpu_ms: Optional[float] = None
     vision_matmul_flops: int = 0
     retained_decode_tokens_for_prefix: Optional[int] = None
+    # DMA chunk during which the two acceptance tensors were published through SM stores.
+    pear_result_dma_bytes: int = 0
 
 
 class ReqTraceRecord(msgspec.Struct, gc=False):
@@ -373,6 +375,7 @@ class SchedTracer:
             gpu_gap_before_ms=gap_ms,
             load_stall_gpu_ms=stall_ms,
             vision_matmul_flops=vision.flops if vision is not None else 0,
+            pear_result_dma_bytes=getattr(getattr(result, "pear_host_publication", None), "dma_bytes", 0),
         )
         self._iter_file.write(_json_encoder.encode(record) + b"\n")
 
