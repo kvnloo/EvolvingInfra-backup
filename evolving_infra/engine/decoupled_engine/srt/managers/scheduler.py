@@ -2298,6 +2298,25 @@ class Scheduler(
 
         gate_reorder = GatePendingReorder.for_loop(self, "overlap")
 
+        decode_input = None
+        if (
+            envs.SGLANG_PEAR_OVERLAP_DECODE_INPUT.get()
+            and self.disaggregation_mode == DisaggregationMode.SYMMETRIC
+            and get_parallel().pp_size == 1
+            and not self.attn_dp_enabled
+            and self.request_receiver.recv_skipper is None
+            and self.request_receiver.input_blocker is None
+            and self.request_receiver.scripted_scheduler_hook is None
+            and not get_disagg().language_only
+            and envs.SGLANG_REQ_WAITING_TIMEOUT.get() <= 0
+            and envs.SGLANG_REQ_RUNNING_TIMEOUT.get() <= 0
+        ):
+            from decoupled_engine.srt.managers.scheduler_components.overlap_decode_input import (
+                OverlapDecodeInput,
+            )
+
+            decode_input = OverlapDecodeInput(self.request_receiver, self.metrics_reporter)
+
         # Compute-first symmetric owner: publish right after each processed
         # result (SGLANG_SYMMETRIC_PUBLISH_AFTER_RESULT).
         publish_after_result = (
@@ -2432,7 +2451,10 @@ class Scheduler(
             # Receive requests
             if timers_on:
                 _t = PHASES.start()
-            self.ingest_requests()
+            if decode_input is None:
+                self.ingest_requests()
+            else:
+                self.ingest_requests(received=decode_input.take())
             if timers_on:
                 PHASES.stop("loop.recv", _t)
             if self._engine_paused:
@@ -2591,6 +2613,11 @@ class Scheduler(
             # Process the last batch
             if self.last_batch:
                 if not disable_overlap_for_batch and not last_processed:
+                    if decode_input is not None and batch is not None and batch.forward_mode.is_decode():
+                        # A single input broadcast, in the same order on all
+                        # TP ranks. Only receipt and CPU-only preparation move.
+                        # Application, allocation and aborts are still next tick.
+                        decode_input.prefetch()
                     pop_and_process()
             elif batch is None:
                 # When the server is idle, do self-check and re-init some states
@@ -2682,7 +2709,7 @@ class Scheduler(
         for prev_batch, prev_result in self.result_queue:
             self.batch_result_processor.advance_grammar_fsm(prev_result, prev_batch)
 
-    def ingest_requests(self, stop_at_pause: bool = False) -> List:
+    def ingest_requests(self, stop_at_pause: bool = False, *, received=None) -> List:
         """Receive and broadcast input, then dispatch queued requests in order.
 
         With stop_at_pause, retain the first pause and all following inputs
@@ -2692,19 +2719,22 @@ class Scheduler(
         The one place a new per-iteration input source belongs; the return
         value exists for the pipeline stages that relay requests onward.
         """
-        local_reqs = []
-        # Avoid re-enqueuing timeout aborts while dispatch is stopped at a pause.
-        if (
-            not self._deferred_input_requests
-            and get_parallel().pp_rank == 0
-            and get_parallel().attn_tp_rank == 0
-            and get_parallel().attn_cp_rank == 0
-        ):
-            local_reqs = self._poll_timeout_aborts()
         recv_start_ns = time.monotonic_ns()
-        self._deferred_input_requests.extend(
-            self.request_receiver.recv_requests(local_reqs=local_reqs)
-        )
+        if received is None:
+            local_reqs = []
+            # Do not enqueue timeout aborts twice while dispatch is paused.
+            if (
+                not self._deferred_input_requests
+                and get_parallel().pp_rank == 0
+                and get_parallel().attn_tp_rank == 0
+                and get_parallel().attn_cp_rank == 0
+            ):
+                local_reqs = self._poll_timeout_aborts()
+            self._deferred_input_requests.extend(
+                self.request_receiver.recv_requests(local_reqs=local_reqs)
+            )
+        else:
+            self._deferred_input_requests.extend(received)
 
         num_requests_to_process = len(self._deferred_input_requests)
         if stop_at_pause:
@@ -2715,7 +2745,7 @@ class Scheduler(
         recv_reqs = self._deferred_input_requests[:num_requests_to_process]
         del self._deferred_input_requests[:num_requests_to_process]
 
-        if recv_reqs:
+        if recv_reqs and received is None:
             # Count successful receive/broadcast time as active; empty polls stay idle.
             self.metrics_reporter.record_scheduler_active(recv_start_ns)
         self.process_input_requests(recv_reqs)
@@ -3819,7 +3849,12 @@ class Scheduler(
         if prefix_len < 0:
             return False
 
-        padded_input_ids = array("q", padded_input_ids)
+        prepared = getattr(getattr(recv_req, "mm_inputs", None), "_decode_padded_ids", None)
+        if prepared is None:
+            padded_input_ids = array("q", padded_input_ids)
+        else:
+            padded_input_ids = prepared
+            del recv_req.mm_inputs._decode_padded_ids
         if prefix_len == 0:
             req.origin_input_ids = padded_input_ids
         else:
