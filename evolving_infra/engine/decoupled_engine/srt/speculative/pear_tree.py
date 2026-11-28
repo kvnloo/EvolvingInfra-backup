@@ -470,6 +470,7 @@ def _kv_path_commit_kernel(
     path_ptr,  # [bs, N] int64
     alen_ptr,  # [bs] int32
     row_elems,  # elements per slot row
+    STORAGE_TYPE: tl.constexpr,
     N: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -477,7 +478,7 @@ def _kv_path_commit_kernel(
     buf = tl.program_id(1)
     chunk = tl.program_id(2)
     a = tl.load(alen_ptr + b).to(tl.int32)
-    base = tl.load(ptrs + buf).to(tl.pointer_type(tl.int16))
+    base = tl.load(ptrs + buf).to(tl.pointer_type(STORAGE_TYPE))
     offs = chunk * BLOCK + tl.arange(0, BLOCK)
     m = offs < row_elems
     # sequential in depth: a source path[d'] >= d' > d is never a target of an earlier move
@@ -491,25 +492,29 @@ def _kv_path_commit_kernel(
 
 
 class PathKVCommitter:
-    """Moves accepted tree nodes' K/V within the verify window of an MHA token pool whose
-    per-layer buffers are contiguous ``[slots, heads, dim]`` rows of 16-bit elements."""
+    """Move accepted nodes' physical KV rows without converting their stored bits."""
 
     def __init__(self, kv_pool):
         pool = getattr(kv_pool, "full_kv_pool", kv_pool)
         k_bufs, v_bufs = list(pool.k_buffer), list(pool.v_buffer)
         assert k_bufs and len(k_bufs) == len(v_bufs)
         row_shape = tuple(k_bufs[0].shape[1:])
+        element_bytes = k_bufs[0].element_size()
         for buf in k_bufs + v_bufs:
             if (
                 buf.dim() != 3
                 or not buf.is_contiguous()
-                or buf.element_size() != 2
+                or element_bytes not in (1, 2)
+                or buf.element_size() != element_bytes
+                or buf.device != k_bufs[0].device
                 or tuple(buf.shape[1:]) != row_shape
             ):
                 raise ValueError(
-                    "tree KV commit needs contiguous [slots, heads, dim] 16-bit K/V buffers "
-                    f"of one row shape, got {tuple(buf.shape)} {buf.dtype}"
+                    "tree KV commit needs contiguous [slots, heads, dim] K/V buffers of "
+                    "one row shape and 8- or 16-bit storage width on the same device, "
+                    f"got {tuple(buf.shape)} {buf.dtype} on {buf.device}"
                 )
+        self.storage_type = tl.uint8 if element_bytes == 1 else tl.int16
         self.row_elems = int(row_shape[0] * row_shape[1])
         self.num_bufs = len(k_bufs) + len(v_bufs)
         self.ptrs = torch.tensor(
@@ -532,6 +537,7 @@ class PathKVCommitter:
             path,
             accept_len,
             self.row_elems,
+            STORAGE_TYPE=self.storage_type,
             N=N,
             BLOCK=self.block,
             num_warps=4,

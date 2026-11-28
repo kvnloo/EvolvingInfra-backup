@@ -240,13 +240,19 @@ def test_tree_accept_matches_reference(n_nodes):
 
 
 @cuda
-def test_path_kv_commit_moves_accepted_rows_only():
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.uint8])
+def test_path_kv_commit_moves_accepted_rows_only(dtype):
     dev = "cuda"
     L, slots, heads, dim, N, bs = 3, 400, 1, 256, 16, 4
 
+    def make_buffer():
+        if dtype == torch.uint8:
+            return torch.randint(256, (slots, heads, dim), device=dev, dtype=dtype)
+        return torch.randn(slots, heads, dim, device=dev, dtype=dtype)
+
     class Pool:
-        k_buffer = [torch.randn(slots, heads, dim, device=dev, dtype=torch.bfloat16) for _ in range(L)]
-        v_buffer = [torch.randn(slots, heads, dim, device=dev, dtype=torch.bfloat16) for _ in range(L)]
+        k_buffer = [make_buffer() for _ in range(L)]
+        v_buffer = [make_buffer() for _ in range(L)]
 
     pool = Pool()
     before_k = [t.clone() for t in pool.k_buffer]
