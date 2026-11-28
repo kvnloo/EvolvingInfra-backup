@@ -121,6 +121,7 @@ from decoupled_engine.srt.mem_cache.common import (
     _skips_unfinished_insert,
     _write_through_ctx,
     backup_kv_cache,
+    discard_kv_cache_backup,
     evict_from_tree_cache,
     match_kv_cache,
     prepare_window_retraction,
@@ -2663,6 +2664,7 @@ def release_req(
     tree_cache: BasePrefixCache,
     hisparse_coordinator: Optional[HiSparseCoordinator],
     offload_kv: bool = True,
+    shared_capacity=None,
 ) -> bool:
     """Returns False when the KV backup failed and the request cannot be resumed."""
     if hisparse_coordinator is not None and not req.finished():
@@ -2678,13 +2680,19 @@ def release_req(
         # DSv4 window residency (window_host): re-attach in-flight spills
         # before the snapshot and keep the host ledger for the resume.
         keep_swa_ledger = prepare_window_retraction(req, tree_cache)
+        backend = get_disagg().disaggregation_decode_retraction_backup
         backup_saved = backup_kv_cache(
             req,
             tree_cache,
             req_to_token_pool,
             token_to_kv_pool_allocator,
-            get_disagg().disaggregation_decode_retraction_backup,
+            backend,
         )
+        if shared_capacity is not None:
+            # Commit the backup only after every rank has its local shard.
+            backup_saved = bool(shared_capacity.consensus.agree([int(backup_saved)])[0])
+            if not backup_saved and backend in ("host_pool", "cpu_tensor"):
+                discard_kv_cache_backup(req, tree_cache, backend)
         if keep_swa_ledger:
             if backup_saved:
                 req.swa_ledger_disposition = LedgerDisposition.KEEP
@@ -2694,7 +2702,11 @@ def release_req(
     release_kv_cache(req, tree_cache, checkpoint=False)
     # NOTE(lsyin): we should use the newly evictable memory instantly.
     num_tokens = remaing_req_count * envs.SGLANG_RETRACT_DECODE_STEPS.get()
-    evict_from_tree_cache(tree_cache, num_tokens)
+    if shared_capacity is not None:
+        if num_tokens:
+            shared_capacity.reclaim_and_check(num_tokens)
+    else:
+        evict_from_tree_cache(tree_cache, num_tokens)
 
     req.reset_for_retract()
     return backup_saved
@@ -3847,12 +3859,17 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         the retract loop converges on this same check, so allocator-side
         shortfalls retract gracefully instead of tripping fail-loud alloc
         errors."""
-        num_tokens = self.new_tokens_required_next_decode(selected_indices)
         requests = (
             self.reqs
             if selected_indices is None
             else [self.reqs[i] for i in selected_indices]
         )
+        shared = getattr(self.tree_cache, "symmetric_decode_capacity", None)
+        if shared is not None and shared.fits_in_committed_pages(requests):
+            return True
+        num_tokens = self.new_tokens_required_next_decode(selected_indices)
+        if shared is not None:
+            return shared.reclaim_and_check(num_tokens)
         allocator = self.token_to_kv_pool_allocator
         fits = allocator.check_decode_capacity(
             num_tokens=num_tokens,
@@ -3884,6 +3901,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         retracted_reqs = []
         reqs_to_abort: List[Req] = []
+        shared = getattr(self.tree_cache, "symmetric_decode_capacity", None)
         first_iter = True
         while first_iter or (
             not self.check_decode_mem(selected_indices=sorted_indices)
@@ -3911,10 +3929,12 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                     self.token_to_kv_pool_allocator,
                 )
                 # Aborting, so a host backup to resume from would be wasted.
-                self.release_req(idx, len(sorted_indices), offload_kv=False)
+                self.release_req(
+                    idx, len(sorted_indices), offload_kv=False, shared_capacity=shared
+                )
                 continue
             # release memory and don't insert into the tree because we need the space instantly
-            if self.release_req(idx, len(sorted_indices)):
+            if self.release_req(idx, len(sorted_indices), shared_capacity=shared):
                 retracted_reqs.append(req)
             else:
                 # No backup exists and the device KV is already freed, so the
@@ -3953,7 +3973,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                     self.req_to_token_pool,
                     self.token_to_kv_pool_allocator,
                 )
-            self.release_req(last_idx, 0, offload_kv=False)
+            self.release_req(last_idx, 0, offload_kv=False, shared_capacity=shared)
             logger.warning(
                 "retract_decode: aborted last request %s due to OOM", last_req.rid
             )
@@ -4013,6 +4033,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         idx: int,
         remaing_req_count: int,
         offload_kv: bool = True,
+        shared_capacity=None,
     ) -> bool:
         return release_req(
             req=self.reqs[idx],
@@ -4022,6 +4043,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             tree_cache=self.tree_cache,
             hisparse_coordinator=self.hisparse_coordinator,
             offload_kv=offload_kv,
+            shared_capacity=shared_capacity,
         )
 
     def prepare_encoder_info_decode(self):

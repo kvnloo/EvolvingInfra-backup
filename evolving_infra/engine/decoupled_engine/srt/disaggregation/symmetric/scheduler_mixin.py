@@ -525,6 +525,16 @@ class SchedulerSymmetricMixin:
         else:
             consensus_group, consensus_size = self.tp_cpu_group, parallel.tp_size
         rank_consensus = RankConsensus(consensus_group, consensus_size)
+        from decoupled_engine.srt.disaggregation.symmetric.decode_capacity import (
+            PagedDecodeCapacity,
+        )
+
+        PagedDecodeCapacity.attach(
+            self.tree_cache,
+            self.token_to_kv_pool_allocator,
+            self.spec_algorithm,
+            rank_consensus,
+        )
         self.import_queue = ImportQueue(
             reader_plane,
             num_active_reqs=lambda: (
