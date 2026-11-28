@@ -346,6 +346,19 @@ impl KvSessions {
         self.register_inner(identity, p, None)
     }
 
+    /// The last bound decode of this live session. The arrival pick and
+    /// tentative candidates do not become the session home.
+    pub fn decode_home(&self, tag: &KvSession) -> Option<String> {
+        let state = self.state.lock();
+        let session = state.sessions.get(&tag.session_id)?;
+        (session.version == tag.version
+            && !session.ended
+            && !session.d.is_empty()
+            && !session.needs_registration
+            && !state.clearing.contains_key(&session.d))
+        .then(|| session.d.clone())
+    }
+
     /// Input: identity, selected P and, outside late D, the selected D.
     /// Output: the tag; `d = None` leaves the decode side unchanged.
     fn register_inner(
@@ -1725,6 +1738,23 @@ mod tests {
             .collect();
         out.sort();
         out
+    }
+
+    #[test]
+    fn decode_home_requires_a_confirmed_placement_and_live_registration() {
+        let owner = KvSessions::new("controller".into());
+        let first = owner.register_late_prefill(&identity(0), "p0").unwrap();
+        owner.note_candidate(&first, "d1");
+        assert_eq!(owner.decode_home(&first), None);
+        owner.bind_decode(&first, "d0");
+        let next = owner.register_late_prefill(&identity(1), "p0").unwrap();
+        owner.note_candidate(&next, "d1");
+        assert_eq!(owner.decode_home(&first), None);
+        assert_eq!(owner.decode_home(&next).as_deref(), Some("d0"));
+        owner.begin_worker_clear("d0");
+        assert_eq!(owner.decode_home(&next), None);
+        owner.end(&identity(1)).unwrap();
+        assert_eq!(owner.decode_home(&next), None);
     }
 
     /// A late-D P registration leaves the decode side alone: a decode change

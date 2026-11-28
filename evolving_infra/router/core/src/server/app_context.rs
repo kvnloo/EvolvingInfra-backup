@@ -353,7 +353,7 @@ impl AppContext {
             {
                 Some(spd) => {
                     let weak = Arc::downgrade(spd);
-                    crate::late_fit::start_collector_over(
+                    crate::late_fit::start_collector_over_with_session_pages(
                         &registry,
                         store,
                         Arc::new(move |_: &WorkerRegistry| {
@@ -365,6 +365,7 @@ impl AppContext {
                         // A symmetric engine fills the capacity fields only
                         // with SGLANG_DECODE_SELECTION_METRICS=1: say so.
                         true,
+                        config.proxy.late_decode.prefer_session_decode,
                     );
                 }
                 None => crate::late_fit::start_collector(&registry, store),

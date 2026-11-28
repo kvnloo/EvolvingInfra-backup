@@ -350,6 +350,10 @@ pub(crate) struct SymmetricLateSession {
 }
 
 impl late_bind::LateSessionHook for SymmetricLateSession {
+    fn previous_decode(&self) -> Option<String> {
+        self.sessions.decode_home(&self.tag)
+    }
+
     fn candidate(&self, worker_url: &str) {
         self.sessions.note_candidate(&self.tag, worker_url);
     }

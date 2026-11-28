@@ -109,6 +109,8 @@ pub struct LateDecodeConfig {
     /// Symmetric choose: wait this long for the owner's admission before
     /// reverting to eager decode bodies. None sends every body at arrival.
     pub defer_body_ms: Option<u64>,
+    /// Use the last confirmed session decode when its capacity and load allow it.
+    pub prefer_session_decode: bool,
     /// `/v1/completions` decode legs carry a token prompt as
     /// `prompt_ids_b64` + `prompt_len` (in either mode).
     pub packed_prompt: bool,
@@ -140,6 +142,7 @@ impl Default for LateDecodeConfig {
             rule: None,
             candidates: None,
             defer_body_ms: None,
+            prefer_session_decode: false,
             packed_prompt: false,
             fit_capacity_tokens: None,
             fit_native: false,

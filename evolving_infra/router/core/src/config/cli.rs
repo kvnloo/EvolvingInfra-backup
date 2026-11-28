@@ -749,6 +749,10 @@ pub struct Cli {
     /// send to eligible candidates so the owner's fallback can still run.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     pub symmetric_pd_defer_decode_body_ms: Option<u64>,
+    /// Keep the session's last bound decode when its observed capacity is
+    /// sufficient and its load is close to the ordinary late decode choice.
+    #[arg(long)]
+    pub symmetric_pd_prefer_session_decode: bool,
     /// `/v1/completions` decode legs carry a token-id prompt as
     /// `prompt_ids_b64` (base64 of little-endian int32 ids) + `prompt_len`
     /// instead of the JSON `prompt` array (not with echo, n > 1,
@@ -809,6 +813,13 @@ impl Cli {
     ) -> Result<crate::config::LateDecodeConfig> {
         use crate::config::{LateDecodeConfig, LateDecodeMode, LateDecodeRule};
         let mode = self.pd_late_decode.unwrap_or_default();
+        if self.symmetric_pd_prefer_session_decode
+            && (self.policy != PolicyKind::SymmetricPd
+                || mode != LateDecodeMode::Choose
+                || !self.pd_late_decode_fit_native)
+        {
+            return Err(anyhow!("--symmetric-pd-prefer-session-decode requires symmetric_pd, late decode choose and native capacity reports"));
+        }
         if self.symmetric_pd_defer_decode_body_ms.is_some()
             && (self.policy != PolicyKind::SymmetricPd || mode != LateDecodeMode::Choose)
         {
@@ -931,6 +942,7 @@ impl Cli {
             rule: Some(rule),
             candidates,
             defer_body_ms: self.symmetric_pd_defer_decode_body_ms,
+            prefer_session_decode: self.symmetric_pd_prefer_session_decode,
             packed_prompt,
             fit_capacity_tokens: self.pd_late_decode_fit_capacity_tokens,
             fit_native: self.pd_late_decode_fit_native,
@@ -1781,6 +1793,7 @@ impl Cli {
             || self.symmetric_pd_decision_replay_header.is_some()
             || self.symmetric_pd_import_cache_policy.is_some()
             || self.symmetric_pd_defer_decode_body_ms.is_some()
+            || self.symmetric_pd_prefer_session_decode
             || self.symmetric_pd_decode_host_return
             || self.symmetric_pd_decode_host_return_timeout_ms.is_some()
             || self.symmetric_pd_decode_host_return_max_tokens.is_some()
@@ -3260,6 +3273,7 @@ mod tests {
                 fit_capacity_tokens: Some(1_900_000),
                 defer_body_ms: None,
                 fit_native: false,
+                prefer_session_decode: false,
                 native_state_poll: false,
                 fit_state_max_age_ms: 1000,
             }

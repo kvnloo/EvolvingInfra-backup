@@ -709,6 +709,9 @@ pub fn render_static_metrics() -> String {
 /// tag in the P's ADMIT frame before it can receive it, and binds the
 /// decode whose leg took the stream. `None` on requests without a tag.
 pub trait LateSessionHook: Send + Sync {
+    fn previous_decode(&self) -> Option<String> {
+        None
+    }
     /// `worker_url` may receive ADMIT for this request: the arrival pick at
     /// registration, and each decided winner before the answer leaves.
     fn candidate(&self, worker_url: &str);
@@ -1586,17 +1589,29 @@ impl LateBind {
                 (signal, winner, plain(winner, charge))
             }
             LateDecodeRule::FitReq if self.config.fit_native => {
-                let (winner, charge, fit, signal) = crate::late_fit::select_native_fit_and_charge(
-                    &self.ledger,
-                    &self.reservations,
-                    &entry.candidates,
-                    &set,
-                    tokens,
-                    entry.key,
-                    input_tokens,
-                    &self.capacity.snapshot(),
-                    Duration::from_millis(self.config.fit_state_max_age_ms),
-                )?;
+                let policy = if self.config.prefer_session_decode {
+                    crate::late_fit::NativeFitPolicy::PreferSession(
+                        entry
+                            .session
+                            .as_ref()
+                            .and_then(|hook| hook.previous_decode()),
+                    )
+                } else {
+                    crate::late_fit::NativeFitPolicy::Capacity
+                };
+                let (winner, charge, fit, signal) =
+                    crate::late_fit::select_native_fit_and_charge_with_policy(
+                        &self.ledger,
+                        &self.reservations,
+                        &entry.candidates,
+                        &set,
+                        tokens,
+                        entry.key,
+                        input_tokens,
+                        &self.capacity.snapshot(),
+                        Duration::from_millis(self.config.fit_state_max_age_ms),
+                        policy,
+                    )?;
                 if !fit {
                     inc(&self.stats.fit_none);
                 }

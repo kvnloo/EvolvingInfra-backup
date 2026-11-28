@@ -13,8 +13,8 @@
 //! * [`DecodeCapacity`]: one decode worker's observed allocation state from
 //!   `/v1/loads?include=core,disagg` (`loads[0].late_d`): allocated requests
 //!   and their context tokens, the allocatable and free GPU tokens, the
-//!   output reserve, the page size and the allocated bootstrap rooms. DP 1
-//!   and page size 64 only (as the gateway).
+//!   output reserve, the page size and the allocated bootstrap rooms. The
+//!   router supports DP 1 reports with 64- or 256-token pages.
 //! * [`start_collector`]: every 100 ms, GET that view from every decode
 //!   worker (400 ms timeout, 128 KiB body cap) and replace the snapshot. It
 //!   never touches the `power-of-two-smg` load poll.
@@ -60,8 +60,8 @@ const MAX_BODY_BYTES: usize = 131_072;
 const MAX_WORKERS: usize = 128;
 /// Rooms a `/v1/loads` sample may list.
 const MAX_ROOMS: usize = 1024;
-/// The only page size the capacity arithmetic supports.
-const PAGE_SIZE: u64 = 64;
+/// Page sizes for which the engine's fixed-reserve admission rule is verified.
+const SUPPORTED_PAGE_SIZES: [u64; 2] = [64, 256];
 /// Least time between two WARN lines of a collector that reports answers
 /// without a usable sample ([`start_collector_over`] `warn_unusable`).
 const UNUSABLE_WARN_INTERVAL: Duration = Duration::from_secs(60);
@@ -86,7 +86,7 @@ pub struct DecodeCapacity {
 impl DecodeCapacity {
     /// One `/v1/loads?include=core,disagg` answer. DP 1 only: TP copies
     /// must not be summed as independent capacity. `None` for anything
-    /// incomplete, truncated, duplicated or with another page size.
+    /// incomplete, truncated, duplicated or with an unsupported page size.
     pub fn parse(value: &Value, round_trip: Duration) -> Option<Self> {
         let loads = value.get("loads")?.as_array()?;
         if loads.len() != 1 {
@@ -126,7 +126,7 @@ impl DecodeCapacity {
             return None;
         }
         let page = d.get("page_size")?.as_u64()?;
-        if page != PAGE_SIZE {
+        if !SUPPORTED_PAGE_SIZES.contains(&page) {
             return None;
         }
         Some(Self {
@@ -203,9 +203,9 @@ pub fn unusable_reason(value: &Value) -> String {
     if let Some(page) = d
         .get("page_size")
         .and_then(Value::as_u64)
-        .filter(|p| *p != PAGE_SIZE)
+        .filter(|p| !SUPPORTED_PAGE_SIZES.contains(p))
     {
-        return format!("page_size {page} (only {PAGE_SIZE})");
+        return format!("page_size {page} (supported: {SUPPORTED_PAGE_SIZES:?})");
     }
     if d.get("allocated_rooms_truncated").and_then(Value::as_bool) != Some(false)
         || d.get("allocated_room_ids_complete")
@@ -277,6 +277,17 @@ pub fn start_collector_over(
     what: &'static str,
     warn_unusable: bool,
 ) {
+    start_collector_over_with_session_pages(registry, store, select, what, warn_unusable, false)
+}
+
+pub(crate) fn start_collector_over_with_session_pages(
+    registry: &Arc<WorkerRegistry>,
+    store: Arc<DecodeCapacityStore>,
+    select: DecodeWorkerList,
+    what: &'static str,
+    warn_unusable: bool,
+    collect_session_pages: bool,
+) {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         tracing::warn!(target: LOG_TARGET, "no tokio runtime; native decode capacity poll not started");
         return;
@@ -313,7 +324,7 @@ pub fn start_collector_over(
                 async move {
                     let started = Instant::now();
                     let url = w.url.clone();
-                    let state = fetch(client, &url, started, warn_unusable).await;
+                    let state = fetch(client, &url, started, warn_unusable, collect_session_pages).await;
                     (url, state)
                 }
             }))
@@ -375,12 +386,17 @@ async fn fetch(
     url: &str,
     started: Instant,
     diagnose: bool,
+    collect_session_pages: bool,
 ) -> Result<DecodeCapacity, Option<String>> {
     let Some(value) = fetch_loads(client, url).await else {
         return Err(None);
     };
-    DecodeCapacity::parse(&value, started.elapsed())
-        .ok_or_else(|| diagnose.then(|| unusable_reason(&value)))
+    let state = DecodeCapacity::parse(&value, started.elapsed())
+        .ok_or_else(|| diagnose.then(|| unusable_reason(&value)))?;
+    if state.page_size == 256 && !collect_session_pages {
+        return Err(diagnose.then(|| "page_size 256 (only 64)".to_string()));
+    }
+    Ok(state)
 }
 
 /// GET one worker's `/v1/loads?include=core,disagg` as JSON (body capped at
@@ -510,6 +526,11 @@ impl LateCharge {
 /// candidates), its charge, whether it fit, and the decision-log signal.
 pub type NativeFit = (usize, LateCharge, bool, String);
 
+pub(crate) enum NativeFitPolicy {
+    Capacity,
+    PreferSession(Option<String>),
+}
+
 /// sgl-model-gateway `select_native_fit_and_charge`: pick among
 /// `candidates[set[..]]` on the observed capacity `states` and charge the
 /// winner `charge_tokens`, with a reservation for `room` of the winner's
@@ -528,6 +549,33 @@ pub fn select_native_fit_and_charge(
     input_tokens: u64,
     states: &HashMap<String, DecodeCapacity>,
     max_age: Duration,
+) -> Option<NativeFit> {
+    select_native_fit_and_charge_with_policy(
+        ledger,
+        reservations,
+        candidates,
+        set,
+        charge_tokens,
+        room,
+        input_tokens,
+        states,
+        max_age,
+        NativeFitPolicy::Capacity,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_native_fit_and_charge_with_policy(
+    ledger: &DecodeTokenBalancer,
+    reservations: &FitReservations,
+    candidates: &[Arc<Worker>],
+    set: &[usize],
+    charge_tokens: u64,
+    room: u64,
+    input_tokens: u64,
+    states: &HashMap<String, DecodeCapacity>,
+    max_age: Duration,
+    policy: NativeFitPolicy,
 ) -> Option<NativeFit> {
     if set.is_empty() {
         return None;
@@ -586,16 +634,42 @@ pub fn select_native_fit_and_charge(
             .then(b.3.cmp(&a.3))
             .then_with(|| url(a.0).cmp(url(b.0)))
     });
-    let fit = chosen.is_some();
-    let winner = match chosen {
+    // S falls back to the token ledger on PEAR's 256-token pages. Read those
+    // reports to test a proposed home, preserving S's choice otherwise.
+    let keep_ledger_choice = matches!(&policy, NativeFitPolicy::PreferSession(_))
+        && set
+            .iter()
+            .any(|&i| states.get(url(i)).is_some_and(|s| s.page_size == 256));
+    let ordinary = if keep_ledger_choice { None } else { chosen };
+    let base = match ordinary {
         Some(r) => r.0,
         None => ledger.d1_index_locked(candidates, set, charge_tokens)?,
     };
-    let signal = if complete {
+    let mut winner = base;
+    if let NativeFitPolicy::PreferSession(Some(home)) = &policy {
+        let base_row = rows.iter().find(|r| r.0 == base);
+        let home_row = rows.iter().find(|r| url(r.0) == home && r.5 <= r.4);
+        if let (Some(b), Some(h)) = (base_row, home_row) {
+            // Allow at most one additional live request and one prompt's
+            // worth of extra active context, including unseen reservations.
+            if h.1 <= b.1.saturating_add(1) && h.2 <= b.2.saturating_add(input_tokens) {
+                winner = h.0;
+            }
+        }
+    }
+    let fit = ordinary.is_some() || winner != base;
+    let mut signal = if complete {
         format!("native_fit={fit}; idx/count/context/free/budget/required/age_ms={rows:?}")
     } else {
         "native_fit=false; native_capacity_missing_or_stale; fallback=d1".to_string()
     };
+    if let NativeFitPolicy::PreferSession(home) = policy {
+        signal.push_str(&format!(
+            "; session_previous={} base_idx={base} session_changed={}",
+            home.as_deref().unwrap_or("-"),
+            winner != base
+        ));
+    }
     let observed_required = states.get(url(winner)).and_then(|s| {
         s.required(if input_tokens > 0 {
             input_tokens
@@ -732,11 +806,152 @@ mod tests {
     }
 
     #[test]
+    fn session_prefers_only_a_fitting_and_comparably_loaded_previous_decode() {
+        let workers = pool(2);
+        let mut initial = capacity(4, 1000, 4096, 4096);
+        initial.page_size = 256;
+        let mut home = initial.clone();
+        home.allocated_requests = 5;
+        home.context_tokens = 1257;
+        home.allocatable_tokens = 1024;
+        let choose = |previous: Option<&str>, home_sample: Option<DecodeCapacity>| {
+            let mut states = HashMap::from([("http://d0".to_owned(), initial.clone())]);
+            if let Some(sample) = home_sample {
+                states.insert("http://d1".to_owned(), sample);
+            }
+            let res = reservations();
+            let (idx, _charge, _, signal) = select_native_fit_and_charge_with_policy(
+                &ledger(),
+                &res,
+                &workers,
+                &[0, 1],
+                257,
+                88,
+                257,
+                &states,
+                Duration::from_secs(1),
+                NativeFitPolicy::PreferSession(previous.map(str::to_owned)),
+            )
+            .unwrap();
+            assert_eq!(res.lock()[&88].capacity_tokens, 1024);
+            (url_of(&workers, idx), signal)
+        };
+        let d1 = Some("http://d1");
+        let (preferred, signal) = choose(d1, Some(home.clone()));
+        assert_eq!(preferred, "http://d1");
+        assert!(signal.contains("session_changed=true"));
+        assert_eq!(choose(None, Some(home.clone())).0, "http://d0");
+        assert_eq!(
+            choose(Some("http://elsewhere"), Some(home.clone())).0,
+            "http://d0"
+        );
+        assert_eq!(choose(d1, None).0, "http://d0");
+        for sample in [
+            DecodeCapacity {
+                allocatable_tokens: 1023,
+                ..home.clone()
+            },
+            DecodeCapacity {
+                allocated_requests: 6,
+                ..home.clone()
+            },
+            DecodeCapacity {
+                context_tokens: 1258,
+                ..home.clone()
+            },
+            DecodeCapacity {
+                sample_age: Duration::from_secs(2),
+                ..home.clone()
+            },
+        ] {
+            assert_eq!(choose(d1, Some(sample)).0, "http://d0");
+        }
+        // Even a less loaded other worker cannot change the stock D1 choice without a home.
+        assert_eq!(
+            choose(
+                None,
+                Some(DecodeCapacity {
+                    allocated_requests: 0,
+                    context_tokens: 0,
+                    ..home
+                })
+            )
+            .0,
+            "http://d0"
+        );
+    }
+
+    #[test]
+    fn an_unseen_reservation_can_exhaust_the_home_budget() {
+        let workers = pool(2);
+        let l = ledger();
+        let res = reservations();
+        let mut sample = capacity(0, 0, 1536, 4096);
+        sample.page_size = 256;
+        let states = HashMap::from([
+            ("http://d0".to_owned(), sample.clone()),
+            ("http://d1".to_owned(), sample),
+        ]);
+        let pick = |room| {
+            select_native_fit_and_charge_with_policy(
+                &l,
+                &res,
+                &workers,
+                &[0, 1],
+                257,
+                room,
+                257,
+                &states,
+                Duration::from_secs(1),
+                NativeFitPolicy::PreferSession(Some("http://d1".to_owned())),
+            )
+            .unwrap()
+        };
+        let (first, _keep, _, _) = pick(91);
+        let (second, _next, _, reason) = pick(92);
+        assert_eq!(url_of(&workers, first), "http://d1");
+        assert_eq!(url_of(&workers, second), "http://d0");
+        assert!(reason.contains("session_changed=false"));
+    }
+
+    #[test]
     fn actual_budget_not_charged_tokens_and_fixed_output_reserve() {
         let s = DecodeCapacity::parse(&sample(), Duration::ZERO).unwrap();
         assert_eq!(s.required(65), Some(640));
         assert_eq!(s.allocated_requests, 2);
         assert!(s.fresh(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn fit_rounds_a_pear_prompt_to_256_token_pages_before_reserving() {
+        let workers = pool(2);
+        let mut states = HashMap::new();
+        for (url, budget) in [("http://d0", 832), ("http://d1", 1024)] {
+            let mut value = sample();
+            let reported = &mut value["loads"][0]["late_d"];
+            reported["page_size"] = 256.into();
+            reported["allocatable_tokens"] = budget.into();
+            states.insert(
+                url.to_string(),
+                DecodeCapacity::parse(&value, Duration::ZERO).unwrap(),
+            );
+        }
+        let reservations = reservations();
+        let (i, _charge, fit, _) = select_native_fit_and_charge(
+            &ledger(),
+            &reservations,
+            &workers,
+            &[0, 1],
+            257,
+            100,
+            257,
+            &states,
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert!(fit);
+        assert_eq!(url_of(&workers, i), "http://d1");
+        assert_eq!(reservations.lock()[&100].capacity_tokens, 1024);
     }
 
     #[test]
@@ -1007,8 +1222,8 @@ mod tests {
             "capacity_available=false (requires_dense_fixed_reserve)"
         );
         let mut s = sample();
-        s["loads"][0]["late_d"]["page_size"] = 256.into();
-        assert_eq!(unusable_reason(&s), "page_size 256 (only 64)");
+        s["loads"][0]["late_d"]["page_size"] = 32.into();
+        assert_eq!(unusable_reason(&s), "page_size 32 (supported: [64, 256])");
         let mut s = sample();
         let row = s["loads"][0].clone();
         s["loads"].as_array_mut().unwrap().push(row);
