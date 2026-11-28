@@ -364,7 +364,7 @@ def materialize_received(batch, parallel):
     # Row 0 detects any failing rank. Row 1 elects a good source on failure.
     # This fence also proves no rank still needs the publication's name.
     votes = torch.tensor(
-        [ok, [rank if value else size for value in ok]], dtype=torch.int32
+        [ok, [rank if value else size for value in ok]], dtype=torch.int32, device="cpu"
     )
     dist.all_reduce(votes, op=dist.ReduceOp.MIN, group=tp.cpu_group)
     complete, sources = votes.tolist()
@@ -430,9 +430,22 @@ def reject_unreadable_import(scheduler, req, message):
         if queue.late_port is not None:
             known |= queue.late_port.key_state(mark.transfer_id) != "unknown"
         if not known:
-            queue.reader_plane.abort_pending(mark, "shared_decode_input_unavailable")
-            if queue.late_port is not None:
-                queue.late_port.note_ended(mark.transfer_id)
+            try:
+                queue.reader_plane.abort_pending(
+                    mark, "shared_decode_input_unavailable"
+                )
+            except (ValueError, RuntimeError):
+                # The reader I/O thread can already own another attempt, or
+                # have an active import after the scheduler removed its entry.
+                logger.warning(
+                    "PEAR decode ingress kept an existing reader transfer rid=%s transfer=%d",
+                    req.rid,
+                    mark.transfer_id,
+                    exc_info=True,
+                )
+            else:
+                if queue.late_port is not None:
+                    queue.late_port.note_ended(mark.transfer_id)
     prepare_abort(req, message, status_code=HTTPStatus.INTERNAL_SERVER_ERROR)
     scheduler.output_streamer.stream_output([req], req.return_logprob)
     forget_kv_session_request(scheduler, req)
