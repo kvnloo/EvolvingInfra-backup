@@ -3831,7 +3831,7 @@ class Scheduler(
         if self._mm_processor is None:
             return
         mm = req.multimodal_inputs
-        if mm is None or mm.mrope_positions is not None:
+        if mm is None or mm.mrope_positions is not None or mm.prepared_mrope_length is not None:
             return
 
         mrope_positions, mrope_position_delta = (

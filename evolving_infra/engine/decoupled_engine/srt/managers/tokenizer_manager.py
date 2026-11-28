@@ -1610,6 +1610,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             input_ids_arr = input_ids  # a packed prompt (late D): no copy
         elif input_ids is not None:
             input_ids_arr = array("q", input_ids)
+        if (
+            mm_inputs is not None
+            and getattr(mm_inputs, "prepared_mrope_length", None) is not None
+            and mm_inputs.input_ids is input_ids
+            and not self.model_config.requires_mm_token_modalities
+        ):
+            # Scheduler uses the top-level packed IDs. Keep the separately
+            # padded cache IDs and the image owner's recovery prompt.
+            mm_inputs = copy.copy(mm_inputs)
+            mm_inputs.input_ids = None
         # Parse sampling parameters
         # Note: if there are preferred sampling params, we use them if they are not
         # explicitly passed in sampling_params

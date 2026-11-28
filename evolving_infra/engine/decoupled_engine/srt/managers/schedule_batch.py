@@ -643,6 +643,8 @@ class MultimodalProcessorOutput(
 
     # for transformers-compatibility
     token_type_ids: Optional[torch.Tensor] = None
+    # Metadata-only Qwen imports can derive the coordinates from mm_items.
+    prepared_mrope_length: Optional[int] = None
 
     @staticmethod
     def from_dict(d: dict) -> MultimodalProcessorOutput:
@@ -664,6 +666,7 @@ class MultimodalProcessorOutput(
             vision_position_ids=d.get("vision_position_ids"),
             media_nums_per_sample=d.get("media_nums_per_sample"),
             visible_frame_counts=d.get("visible_frame_counts"),
+            prepared_mrope_length=d.get("prepared_mrope_length"),
         )
 
     @staticmethod
@@ -754,6 +757,26 @@ class MultimodalInputs:
     media_nums_per_sample: Optional[List[int]] = None
     visible_frame_counts: Optional[torch.Tensor] = None
 
+    prepared_mrope_length: Optional[int] = None
+
+    def materialize_prepared_mrope(self):
+        """Return the absolute prompt coordinates, computing them once on a compact import."""
+        if self.prepared_mrope_length is not None:
+            from decoupled_engine.image_layout import qwen_mrope_positions
+
+            items = [
+                {
+                    "offsets": item.offsets,
+                    "image_grid_thw": item.model_specific_data["image_grid_thw"].reshape(-1).tolist(),
+                }
+                for item in self.mm_items
+            ]
+            config = self.mm_items[0].model_specific_data["image_config"]
+            axes, _ = qwen_mrope_positions(self.prepared_mrope_length, items, config)
+            self.mrope_positions = torch.tensor(axes, dtype=torch.int64)
+            self.prepared_mrope_length = None
+        return self.mrope_positions
+
     def release_features(self):
         """Release feature tensors to free GPU memory."""
         for item in self.mm_items:
@@ -835,6 +858,7 @@ class MultimodalInputs:
         optional_args = [
             "mrope_positions",
             "mrope_position_delta",
+            "prepared_mrope_length",
             "im_token_id",
             "im_start_id",
             "im_end_id",
@@ -887,6 +911,9 @@ class MultimodalInputs:
         return image_tokens, audio_tokens, video_tokens
 
     def merge(self, other: MultimodalInputs):
+        # Each layout is relative to its own prompt until the two inputs are joined.
+        self.materialize_prepared_mrope()
+        other.materialize_prepared_mrope()
 
         # args needed to be merged
         optional_args = [
@@ -1819,11 +1846,11 @@ class Req(ReqDllmMixin):
             # Branches and aborted turns must leave the parent's metadata intact.
             self.multimodal_inputs = dataclasses.replace(self.multimodal_inputs)
 
-        positions = image_inputs.mrope_positions
+        positions = image_inputs.materialize_prepared_mrope()
         if positions is not None:
             prefix_len = len(self.origin_input_ids) - positions.shape[1]
             prefix = (
-                self.multimodal_inputs.mrope_positions
+                self.multimodal_inputs.materialize_prepared_mrope()
                 if self.multimodal_inputs is not None
                 else None
             )
@@ -1997,7 +2024,7 @@ class Req(ReqDllmMixin):
         if (
             self.is_retracted
             and self.multimodal_inputs is not None
-            and self.multimodal_inputs.mrope_positions is not None
+            and self.multimodal_inputs.materialize_prepared_mrope() is not None
         ):
             from decoupled_engine.srt.managers.mm_utils import (
                 extend_mrope_positions_for_retracted_request,

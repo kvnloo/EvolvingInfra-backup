@@ -193,6 +193,23 @@ def test_leg_without_pixels_or_import_fetches_them_from_the_owner():
         assert torch.equal(a.feature, b.feature)
 
 
+def test_compact_decode_import_restores_the_prefill_positions(monkeypatch):
+    from decoupled_engine.srt.managers.schedule_batch import MultimodalInputs
+
+    monkeypatch.setenv("SGLANG_PEAR_COMPACT_DECODE_INPUT", "1")
+    prefill = run(processor(), UPLOADS, request())
+    with Owner() as owner:
+        decode = run(processor(), None, request(prepared_image_source=owner.source, kv_import={"x": 1}))
+    assert decode.mrope_positions is None
+    assert decode.prepared_mrope_length == len(EXPANDED)
+    assert decode.padded_input_ids == CACHED
+    assert torch.equal(decode.mrope_position_delta, prefill.mrope_position_delta)
+    sched_inputs = MultimodalInputs.from_processor_output(decode)
+    assert sched_inputs.mrope_positions is None
+    assert torch.equal(sched_inputs.materialize_prepared_mrope(), prefill.mrope_positions)
+    assert sched_inputs.materialize_prepared_mrope() is sched_inputs.mrope_positions
+
+
 def test_images_that_differ_from_the_layout_are_rejected():
     swapped = [UPLOADS[1], UPLOADS[0]]
     with pytest.raises(ValueError, match="differ from their prepared layout"):

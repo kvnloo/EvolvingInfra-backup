@@ -233,6 +233,16 @@ def qwen_image_grid(width, height, config):
     return 1, resized_height // p, resized_width // p
 
 
+def qwen_prepared_image_delta(items):
+    """Decode position offset for still images returned by expand_image_layout."""
+    # Each image consumes h*w tokens, while its position axes advance by max(h, w).
+    delta = 0
+    for item in items:
+        height, width = item["n_llm_h"], item["n_llm_w"]
+        delta += max(height, width) - height * width
+    return delta
+
+
 def qwen_mrope_positions(num_tokens, items, config):
     """Qwen3.5 M-RoPE positions of an expanded prompt, from its image layout alone.
 

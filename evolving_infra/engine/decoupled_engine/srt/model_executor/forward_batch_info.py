@@ -1579,6 +1579,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         # sequential delta-based positions.
         # This is needed for image generation models (e.g. GlmImage) where
         # decode tokens require 2D spatial MRoPE positions, not sequential.
+        if mm_input.prepared_mrope_length is not None and seq_len <= mm_input.prepared_mrope_length:
+            mm_input.materialize_prepared_mrope()
         if (
             mm_input.mrope_positions is not None
             and mm_input.mrope_positions.shape[1] >= seq_len
@@ -1627,8 +1629,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         # per-request computation path.
         has_precomputed_mrope = any(
             mm is not None
-            and mm.mrope_positions is not None
-            and mm.mrope_positions.shape[1] >= seq_lens_cpu[i]
+            and (
+                (mm.mrope_positions is not None and mm.mrope_positions.shape[1] >= seq_lens_cpu[i])
+                or (mm.prepared_mrope_length is not None and mm.prepared_mrope_length >= seq_lens_cpu[i])
+            )
             for i, mm in enumerate(mm_inputs)
         )
         has_multimodal_input = any(mm is not None for mm in mm_inputs)
@@ -1706,7 +1710,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     .repeat(3, 1)
                 )
             else:
-                mrope_positions = mm_input.mrope_positions[
+                mrope_positions = mm_input.materialize_prepared_mrope()[
                     :,
                     extend_prefix_len : extend_prefix_len + extend_seq_len,
                 ]

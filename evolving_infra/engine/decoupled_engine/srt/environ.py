@@ -2681,6 +2681,9 @@ class Envs:
 
     # Stage multimodal position offsets without synchronizing the draft stream.
     SGLANG_SPEC_MROPE_DELTA_ASYNC_COPY = EnvBool(False)
+    # Send the image layout and offset for prepared decode imports. Off
+    # keeps the full prompt coordinates and duplicate expanded token IDs.
+    SGLANG_PEAR_COMPACT_DECODE_INPUT = EnvBool(False)
     # Kill-switch for the draft-extend cuda graph. Draft extend then always runs
     # eager. Escape hatch for setups where the capture's memory pool costs more
     # than the graph saves (e.g. DeepEP MoE workspace captured at full dispatch

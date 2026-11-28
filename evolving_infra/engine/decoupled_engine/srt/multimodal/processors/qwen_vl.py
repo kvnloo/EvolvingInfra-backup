@@ -25,6 +25,7 @@ from decoupled_engine.image_layout import (
 from decoupled_engine.image_layout import image_config as freeze_image_config
 from decoupled_engine.image_layout import (
     qwen_mrope_positions,
+    qwen_prepared_image_delta,
     qwen_vision_matmul_flops,
 )
 from decoupled_engine.srt.environ import envs
@@ -1480,7 +1481,17 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                     model_specific_data=specific,
                 )
             )
-        axes, delta = qwen_mrope_positions(len(expanded), metadata, config)
+        compact = (
+            not uploaded
+            and envs.SGLANG_PEAR_COMPACT_DECODE_INPUT.get()
+            and getattr(request_obj, "session_params", None) is None
+        )
+        positions = None
+        if compact:
+            delta = qwen_prepared_image_delta(metadata)
+        else:
+            axes, delta = qwen_mrope_positions(len(expanded), metadata, config)
+            positions = torch.tensor(axes, dtype=torch.int64)
         if uploaded:
             mm_items = self._prepare_mm_items_for_transport(mm_items)
             self._mark_cuda_ipc_features_for_deferred_reconstruction(mm_items)
@@ -1493,7 +1504,8 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             im_token_id=self.mm_tokens.image_token_id,
             video_token_id=self.mm_tokens.video_token_id,
             audio_token_id=self.mm_tokens.audio_token_id,
-            mrope_positions=torch.tensor(axes, dtype=torch.int64),
+            prepared_mrope_length=len(expanded) if compact else None,
+            mrope_positions=positions,
             mrope_position_delta=torch.tensor([[delta]], dtype=torch.int64),
         )
 
