@@ -678,6 +678,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._tree_acc_slot = 0
         self._tree_kv: Optional[_ptree.PathKVCommitter] = None
         self._keyed_seeds: Optional[_pks.SeedTable] = None
+        self._tp_sample_min_rows = envs.SGLANG_PEAR_TP_SAMPLE_MIN_ROWS.get()
+        self._tp_sample_group = None
+        self._tp_sample_logged = False
         self._lattice_dump = LatticeDump.create(self.device)
         self._eager_lattice: Optional[dict] = None
         self._tree_packer: Optional[_pvb.TreePacker] = None
@@ -693,6 +696,15 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
         if get_parallel().attn_dp_enabled:
             raise ValueError("SGLANG_PEAR_TREE does not support dp attention.")
+        if (
+            self._tp_sample_min_rows > 0
+            and is_cuda()
+            and get_parallel().attn_cp_size == 1
+            and self._target_logits_processor is not None
+            and self._target_logits_processor.do_tensor_parallel_all_gather
+            and self._tp_sync.enabled(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY)
+        ):
+            self._tp_sample_group = get_dp_tp_group()
         if not 2 <= int(self.block_size) <= 32:
             raise ValueError(
                 "SGLANG_PEAR_TREE needs 2 <= --speculative-num-draft-tokens <= 32, "
@@ -796,13 +808,39 @@ class DFlashWorkerV2(BaseSpecWorker):
         pack=None,
     ) -> torch.Tensor:
         """The target's token after every node: argmax for greedy batches, the keyed draw
-        for sampled ones; -1 for nodes a batch-wide budget did not verify. Broadcast from
-        rank 0 so every rank accepts the same path."""
+        for sampled ones; -1 for nodes a batch-wide budget did not verify. TP ranks share
+        their decisions before accepting a path."""
         n = int(self.block_size)
         sampling_info = batch.sampling_info
+        live = bs * n if pack is None else min(pack.rows - (pack.bs_graph - bs), bs * n)
+        sample_group = None
+        if (
+            self._tp_sample_group is not None
+            and live >= self._tp_sample_min_rows
+            and target_predict is None
+            and not _is_all_greedy(sampling_info)
+            and not batch.return_logprob
+            and not batch.has_grammar
+            and getattr(sampling_info, "sampling_mask_batch_indices", None) is None
+            and logits.shape[-1] == self.model_runner.model_config.vocab_size
+            # With mixed top-k, preserve the same global topk kernel width (and
+            # tie-breaking) as the unsharded sampler. No top-k needs no width.
+            and (
+                not sampling_info.need_top_k_sampling
+                or getattr(draft_input, "max_top_k", None) is not None
+            )
+        ):
+            sample_group = self._tp_sample_group
+            if not self._tp_sample_logged:
+                if sample_group.rank_in_group == 0:
+                    logger.info(
+                        "PEAR sampling %d full-vocabulary verify rows across %d TP ranks",
+                        live,
+                        sample_group.world_size,
+                    )
+                self._tp_sample_logged = True
         if pack is not None:
             # Packed rows (a batch-wide budget): the live requests' rows come first.
-            live = min(pack.rows - (pack.bs_graph - bs), bs * n)
             p2d = pack.p2d[:live]
             if target_predict is not None:
                 # Greedy rows whose argmax ran on the vocab shards.
@@ -823,6 +861,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     seeds=self._keyed_seeds.gather(batch.reqs, batch.req_pool_indices),
                     positions=flat_pos[p2d],
                     draft_input=draft_input,
+                    tp_group=sample_group,
                 )
             pred = torch.full((bs * n,), -1, dtype=torch.int64, device=draws.device)
             pred.index_copy_(0, p2d, draws.to(torch.int64))
@@ -844,9 +883,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                 seeds=self._keyed_seeds.gather(batch.reqs, batch.req_pool_indices),
                 positions=prefix_lens.view(bs, 1).to(torch.int64) + depth,
                 draft_input=draft_input,
+                tp_group=sample_group,
             )
         pred = pred.to(torch.int64).contiguous()
-        self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, pred)
+        if sample_group is None:
+            self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, pred)
         return pred
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:

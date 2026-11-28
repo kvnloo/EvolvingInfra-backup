@@ -2717,6 +2717,9 @@ class Envs:
     # Sampled requests in tree mode draw every node's token with the position-keyed
     # exponential race (pear_keyed_sampler.py). Off: tree mode serves greedy requests only.
     SGLANG_PEAR_KEYED_SAMPLER = EnvBool(False)
+    # Minimum live tree-verify rows to split position-keyed target sampling across
+    # the TP group. Zero keeps every rank sampling all rows.
+    SGLANG_PEAR_TP_SAMPLE_MIN_ROWS = EnvInt(0)
     # Verify rows of one tree verify by batch size, "bs:rows;..." (rows "xK" = K per
     # request; a batch takes the first entry with bs >= its size, the last one above).
     # Nodes are kept by path score across the batch, every request keeps its root.

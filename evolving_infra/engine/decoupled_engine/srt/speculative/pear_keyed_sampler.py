@@ -24,7 +24,8 @@ samples every position exactly from p, so this does too.
 
 Seeds. A request's seed is its ``sampling_seed`` when given, else 63 bits hashed from its
 request id, so every TP rank derives the same seed without a collective. The draws are still
-broadcast from rank 0 (``SpecTpSyncSite.DFLASH_ACCEPT_GREEDY``) like the greedy predictions.
+broadcast from rank 0 by default. With TP row sampling, every rank samples a disjoint slice
+of the replicated full-vocabulary logits and all-gathers the resulting integer token IDs.
 
 Greedy rows (top_k <= 1) take the argmax of their logits. Requests with penalties, min_p,
 logit bias, grammar or a custom logit processor are rejected: the verify rows do not see
@@ -322,6 +323,7 @@ def sample_nodes(
     positions: torch.Tensor,
     draft_input=None,
     chunk_rows: int = SAMPLE_CHUNK_ROWS,
+    tp_group=None,
 ) -> torch.Tensor:
     """The per-node draws of one verify pass: [bs, N] int64. ``positions`` [bs, N] = prefix
     length + node depth. Greedy rows (top_k <= 1) take the argmax of their logits."""
@@ -334,6 +336,7 @@ def sample_nodes(
         positions=positions.reshape(-1),
         draft_input=draft_input,
         chunk_rows=chunk_rows,
+        tp_group=tp_group,
     ).view(bs, n_nodes)
 
 
@@ -346,6 +349,7 @@ def sample_rows(
     positions: torch.Tensor,
     draft_input=None,
     chunk_rows: int = SAMPLE_CHUNK_ROWS,
+    tp_group=None,
 ) -> torch.Tensor:
     """The draws of verify rows: row r belongs to request ``req_of_row[r]`` and sits at
     ``positions[r]``. Each row's target distribution uses its request's temperature, top-k and
@@ -353,6 +357,14 @@ def sample_rows(
     (every row's draw depends on its own row only). Greedy rows (top_k <= 1) take the argmax."""
     from types import SimpleNamespace
 
+    total_rows = logits.shape[0]
+    if tp_group is not None:
+        rows_per_rank = (total_rows + tp_group.world_size - 1) // tp_group.world_size
+        start = tp_group.rank_in_group * rows_per_rank
+        owned = slice(start, start + rows_per_rank)
+        logits = logits[owned]
+        req_of_row = req_of_row[owned]
+        positions = positions.reshape(-1)[owned]
     rows = logits.shape[0]
     r = req_of_row.to(torch.int64)
     temperatures = sampling_info.temperatures.view(-1, 1)[r]
@@ -381,4 +393,12 @@ def sample_rows(
     if bool(sampling_info.need_top_k_sampling):
         greedy = top_ks <= 1
         draws = torch.where(greedy, torch.argmax(logits, dim=-1), draws)
+    if tp_group is not None:
+        # Contiguous row blocks keep rank order equal to the original verify order.
+        # Empty and short last blocks still enter the same fixed-size collective.
+        if rows < rows_per_rank:
+            draws = torch.nn.functional.pad(draws, (0, rows_per_rank - rows))
+        gathered = draws.new_empty(rows_per_rank * tp_group.world_size)
+        tp_group.all_gather_into_tensor(gathered, draws)
+        return gathered[:total_rows]
     return draws

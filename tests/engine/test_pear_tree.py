@@ -490,6 +490,58 @@ def test_chunked_keyed_sampling_draws_the_same_tokens_with_less_memory(top_p):
     assert peaks[pks.SAMPLE_CHUNK_ROWS] * 4 < peaks[bs * n]
 
 
+def _check_tp_sampled_rows(rank, rendezvous):
+    from types import SimpleNamespace
+
+    import torch.distributed as dist
+
+    from decoupled_engine.srt.speculative import dflash_utils
+
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=4)
+    try:
+        group = SimpleNamespace(
+            rank_in_group=rank, world_size=4, all_gather_into_tensor=dist.all_gather_into_tensor
+        )
+        # This CPU test uses the engine's torch nucleus implementation even on
+        # machines whose default top-p kernel requires a CUDA tensor.
+        dflash_utils.top_p_renorm_prob = None
+        seeds = torch.tensor([19, 8192, 55, 967, 1234, 112, 718])
+        generator = torch.Generator().manual_seed(52)
+        for rows in (5, 64, 127, 128, 129, 193):
+            # Packed tree rows need not be adjacent for the same request.
+            request_rows = torch.randint(len(seeds), (rows,), generator=generator)
+            positions = torch.randint(262144, (rows,), generator=generator)
+            logits = torch.randn(rows, 257, generator=generator).to(torch.bfloat16)
+            for mixed_k in (False, True):
+                info = SimpleNamespace(
+                    temperatures=torch.linspace(0.5, 1.2, len(seeds)).view(-1, 1),
+                    top_ps=torch.linspace(0.7, 0.95, len(seeds)),
+                    top_ks=torch.tensor([1, 2, 8, 4, 1, 3, 8]) if mixed_k else torch.full((7,), 257),
+                    need_top_k_sampling=mixed_k,
+                    need_top_p_sampling=True,
+                )
+                kwargs = dict(
+                    req_of_row=request_rows, positions=positions, seeds=seeds,
+                    draft_input=SimpleNamespace(max_top_k=8 if mixed_k else None),
+                )
+                replicated = pks.sample_rows(logits, info, **kwargs)
+                partitioned = pks.sample_rows(logits, info, tp_group=group, **kwargs)
+                assert torch.equal(replicated, partitioned), (rank, rows, mixed_k)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_tp_keyed_sampling_preserves_full_and_packed_rows(tmp_path):
+    import torch.distributed as dist
+
+    if not dist.is_available() or not dist.is_gloo_available():
+        pytest.skip("needs Gloo")
+    torch.multiprocessing.spawn(
+        _check_tp_sampled_rows, args=((tmp_path / "tp-sampler").as_uri(),), nprocs=4
+    )
+
+
 @pytest.mark.parametrize(
     "tree,gdn,skips",
     [("ddtree", "a", True), (" DDTree ", "B ", True), ("ddtree", "snapshot", False), ("ddtree", "", False),
