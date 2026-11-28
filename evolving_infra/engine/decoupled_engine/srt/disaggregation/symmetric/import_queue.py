@@ -87,10 +87,12 @@ IMPORT_CLIENT_ABORT = "aborted by client"
 IMPORT_FAILED_ABORT_PREFIX = "symmetric P/D import failed: "
 
 # Late D walk: the admission dimensions of a late
-# import, in the order of ImportQueue._late_need_and_budgets, and the misses
+# import, in the order of ImportQueue._late_need, and the misses
 # that count as memory-blocked for the claim's prefill reserve (6.4).
 LATE_DIMS = ("full", "swa", "budget", "clean")
 LATE_MEMORY_MISSES = ("full", "swa", "clean", "prealloc_retry")
+# Unbounded dimensions in the int32 TP capacity vote. Token indices are int32.
+_UNBOUNDED = (1 << 31) - 1
 
 
 def ceil_align(length: int, page_size: int) -> int:
@@ -365,6 +367,7 @@ class ImportQueue:
         self.late_metrics: Any = None
         self.stats_late_miss: Dict[str, int] = {}
         self.stats_late_gate: Dict[str, int] = {}
+        self.stats_tp_split_full_budget = 0
         self.stats_late_ended: Dict[str, int] = {}
         self.stats_claim_skips = 0
         self.num_active_reqs = num_active_reqs
@@ -741,7 +744,7 @@ class ImportQueue:
         admitted = 0
         while self.pending:
             entry = self.pending[0]
-            if not self._can_admit(entry.req):
+            if not self.consensus.agree([int(self._can_admit(entry.req))])[0]:
                 break
             self.pending.pop(0)
             try:
@@ -784,22 +787,37 @@ class ImportQueue:
         claim_need = None
         taken = set()
         allocated: List[int] = []
+        capacity = None
         for i, entry in late.walk_order(self.pending):
             req = entry.req
-            gate = self._late_slot_gate()
+            if capacity is None:
+                capacity = self._agreed_late_capacity()
+            gate, budgets, max_full = capacity
             if gate is not None:
                 self.stats_late_gate[gate] = self.stats_late_gate.get(gate, 0) + 1
                 break
-            need, budgets = self._late_need_and_budgets(req)
+            need = self._late_need(req, check_clean=budgets[3] != math.inf)
             before = budgets[0]
             if entry.late_d_state is None:
-                if not self._can_admit(req):
+                if not self.consensus.agree([int(self._can_admit(req))])[0]:
                     break
             elif not late.admit_fits(entry, need, claim_need, *budgets):
                 reason = self._miss_reason(need, budgets)
                 self.stats_late_miss[reason] = self.stats_late_miss.get(reason, 0) + 1
+                if before < need[0] <= max_full and late.is_leader:
+                    self.stats_tp_split_full_budget += 1
+                    count = self.stats_tp_split_full_budget
+                    if count <= 3 or count % 1000 == 0:
+                        logger.info(
+                            "symmetric-pd import TP capacity rid=%s need=%d full_min=%d "
+                            "full_max=%d split_holds=%d",
+                            req.rid, need[0], before, max_full, count,
+                        )
                 claim_need = late.on_no_fit(entry, need, claim_need, reason=reason)
                 continue
+            # Eviction, prefix locks and allocation can change the next budget,
+            # including when preallocation rolls back. A run of misses shares one vote.
+            capacity = None
             try:
                 entry.host_loaded_tokens = self._prealloc(req)
             except ImportPreallocRetry as e:
@@ -829,44 +847,46 @@ class ImportQueue:
         self._walk_digest(allocated)
         return admitted
 
-    def _late_slot_gate(self) -> Optional[str]:
-        if self.req_to_token_pool.available_size() <= 0:
-            return "no_req_slot"
-        alloc = self.req_to_metadata_buffer_idx_allocator
-        if alloc is not None and alloc.available_size() <= self.export_aux_reserve:
-            # The last aux slots stay for bound P-legs.
-            return "no_aux"
-        return None
-
-    def _late_need_and_budgets(
-        self, req: Req
-    ) -> Tuple[Tuple[int, ...], Tuple[float, ...]]:
-        """(need, budget) per LATE_DIMS: full tokens (net of F-A), SWA tokens
-        (SWA-tail import), the F-B cap left (inf with no other import active:
-        an import above the cap is admitted alone), clean pages (M4)."""
-        required = self._required_tokens(req)
+    def _agreed_late_capacity(self) -> Tuple[Optional[str], Tuple[float, ...], int]:
+        """Group minima before any rank may enter preallocation's nested votes."""
+        rows = self.req_to_token_pool.available_size()
+        aux = self.req_to_metadata_buffer_idx_allocator
+        # Bound P-legs keep the final aux rows.
+        aux_rows = (
+            aux.available_size() - self.export_aux_reserve
+            if aux is not None
+            else _UNBOUNDED
+        )
+        full = self._allocatable_tokens()
+        swa = self._allocatable_swa_tokens() if self.swa_tail_import else _UNBOUNDED
+        cap = self._budget_tokens()
+        # Admit an import larger than the cap when it is the only one.
+        cap_left = (
+            cap - self.active_import_tokens()
+            if cap is not None and self.active
+            else _UNBOUNDED
+        )
         clean = self._allocatable_clean_tokens()
-        need_swa = self._required_swa_tokens(req) if self.swa_tail_import else 0
-        need_clean = (
-            ceil_align(len(req.origin_input_ids), self.page_size)
-            if clean is not None
-            else 0
+        rows, aux_rows, full, swa, cap_left, clean, neg_max_full = self.consensus.agree(
+            [rows, aux_rows, full, swa, cap_left,
+             clean if clean is not None else _UNBOUNDED, -full]
         )
-        budget = self._budget_tokens()
-        budget_left = (
-            budget - self.active_import_tokens()
-            if budget is not None and self.active
-            else math.inf
+        gate = None
+        if rows <= 0:
+            gate = "no_req_slot"
+        elif aux_rows <= 0:
+            gate = "no_aux"
+        budgets = (full, *(math.inf if n == _UNBOUNDED else n for n in (swa, cap_left, clean)))
+        return gate, budgets, -neg_max_full
+
+    def _late_need(self, req: Req, *, check_clean: bool) -> Tuple[int, ...]:
+        required = self._required_tokens(req)
+        return (
+            required,
+            self._required_swa_tokens(req) if self.swa_tail_import else 0,
+            required,
+            ceil_align(len(req.origin_input_ids), self.page_size) if check_clean else 0,
         )
-        swa = self._allocatable_swa_tokens() if self.swa_tail_import else math.inf
-        need = (required, need_swa, required, need_clean)
-        budgets = (
-            self._allocatable_tokens(),
-            swa,
-            budget_left,
-            clean if clean is not None else math.inf,
-        )
-        return need, budgets
 
     @staticmethod
     def _miss_reason(need: Tuple[int, ...], budgets: Tuple[float, ...]) -> str:
@@ -1333,11 +1353,21 @@ class ImportQueue:
                 swa_tail_len=swa_tail_len if self.swa_tail_import else fill_len,
                 req_to_token_pool=self.req_to_token_pool,
             )
-        if kv_loc is None:
-            # undo this attempt: release the prefix lock and the req slot
+        if not self.consensus.agree([int(kv_loc is not None)])[0]:
+            # A peer's reclaim can fall short even after the shared fit check.
+            # Discard only the newly allocated suffix; the locked prefix is tree-owned.
+            if kv_loc is not None:
+                allocator.free(kv_loc)
             if req.last_node is not None:
                 self._release_prefix_lock(req)
-            self.req_to_token_pool.free(req)  # takes the Req; resets req.req_pool_idx
+            if req.kv.holds_mamba:
+                self.req_to_token_pool.free_mamba_cache(req)
+            self.req_to_token_pool.free(req)
+            req.kv_committed_len = 0
+            req.kv.mark_kv_released()
+            req.prefix_len = 0
+            if kv_loc is not None:
+                raise ImportPreallocRetry("a TP peer could not allocate the import's KV pages")
             if self.swa_tail_import:
                 detail = (
                     f"full pool has {allocator.full_available_size()} free tokens, need {required}; "
