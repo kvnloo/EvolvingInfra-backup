@@ -503,6 +503,7 @@ def _check_tp_sampled_rows(rank, rendezvous):
         group = SimpleNamespace(
             rank_in_group=rank,
             world_size=4,
+            device_group=dist.group.WORLD,
             all_gather_into_tensor=dist.all_gather_into_tensor,
             all_to_all_single=dist.all_to_all_single,
         )
@@ -536,8 +537,56 @@ def _check_tp_sampled_rows(rank, rendezvous):
                     shard, info, tp_group=group, vocab_sharded=True, **kwargs
                 )
                 assert torch.equal(replicated, exchanged), (rank, rows, mixed_k)
+        _check_live_verify_predictions(group)
     finally:
         dist.destroy_process_group()
+
+
+def _check_live_verify_predictions(group):
+    from types import MethodType, SimpleNamespace
+
+    import torch.distributed as dist
+
+    from decoupled_engine.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
+
+    bs, nodes, vocab, rows = 4, 8, 260, 25
+    generator = torch.Generator().manual_seed(187)
+    logits = torch.randn(rows, vocab, generator=generator).to(torch.bfloat16)
+    shard = logits.chunk(group.world_size, dim=-1)[group.rank_in_group].contiguous()
+    prefix_lens = torch.tensor([995, 64783, 18742, 10761])
+    depths = torch.randint(nodes, (bs, nodes), generator=generator)
+    seeds = torch.tensor([5551, 65, 123, 6697])
+    pack = SimpleNamespace(bs_graph=bs + 1, rows=rows + 1,
+                           p2d=torch.randperm(bs * nodes, generator=generator)[:rows])
+    info = SimpleNamespace(is_all_greedy=False, temperatures=torch.ones(bs, 1),
+                           top_ps=torch.full((bs,), 0.95), top_ks=torch.full((bs,), vocab),
+                           need_top_p_sampling=True, need_top_k_sampling=False)
+    batch = SimpleNamespace(sampling_info=info, reqs=[], req_pool_indices=torch.arange(bs))
+
+    def restore(local):
+        pieces = [torch.empty_like(local) for _ in range(group.world_size)]
+        dist.all_gather(pieces, local)
+        return torch.cat(pieces, dim=-1)
+
+    worker = SimpleNamespace(
+        block_size=nodes, _tp_sample_group=group, _tp_sample_logged=True,
+        _tp_sample_vocab_logged=True, _tp_sample_checks_left=2,
+        _tp_sync=SimpleNamespace(sync=lambda site, tensor: dist.broadcast(tensor, src=0)),
+        _keyed_seeds=SimpleNamespace(gather=lambda reqs, indices: seeds),
+        _target_logits_processor=SimpleNamespace(gather_pear_verify_logits=restore),
+    )
+    worker._tree_predictions = MethodType(DFlashWorkerV2._tree_predictions, worker)
+    pred = worker._tree_predictions(
+        batch=batch, logits=shard, target_predict=None, prefix_lens=prefix_lens,
+        depth=depths, draft_input=None, bs=bs, pack=pack, sample_group=group, vocab_sharded=True,
+    )
+    run_check = DFlashWorkerV2._check_vocab_sharded_predictions
+    run_check(worker, pred, shard, batch, prefix_lens, depths, None, bs, pack)
+    assert worker._tp_sample_checks_left == 1
+    if group.rank_in_group == 2:
+        pred.view(-1)[pack.p2d[0]] = -2
+    with pytest.raises(RuntimeError, match="1 token IDs across 4 TP ranks"):
+        run_check(worker, pred, shard, batch, prefix_lens, depths, None, bs, pack)
 
 
 def test_tp_keyed_sampling_preserves_full_and_packed_rows(tmp_path):

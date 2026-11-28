@@ -682,6 +682,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._tp_sample_group = None
         self._tp_sample_logged = False
         self._tp_sample_vocab_logged = False
+        self._tp_sample_checks_left = envs.SGLANG_PEAR_TP_SAMPLE_CHECK_STEPS.get()
         self._lattice_dump = LatticeDump.create(self.device)
         self._eager_lattice: Optional[dict] = None
         self._tree_packer: Optional[_pvb.TreePacker] = None
@@ -914,6 +915,41 @@ class DFlashWorkerV2(BaseSpecWorker):
             return None
         processors[0].defer_verify_gather = True
         return processors[0]
+
+    def _check_vocab_sharded_predictions(
+        self, pred, shard, batch, prefix_lens, depth, draft_input, bs, pack
+    ):
+        # Reuse this step's LM-head output, tree, seeds and positions. Only the
+        # live sampler reads them again; the target forward and commit run once.
+        reference = self._tree_predictions(
+            batch=batch,
+            logits=self._target_logits_processor.gather_pear_verify_logits(shard),
+            target_predict=None,
+            prefix_lens=prefix_lens,
+            depth=depth,
+            draft_input=draft_input,
+            bs=bs,
+            pack=pack,
+        )
+        group = self._tp_sample_group
+        errors = (pred != reference).count_nonzero()
+        torch.distributed.all_reduce(errors, group=group.device_group)
+        mismatches = int(errors.item())
+        if mismatches:
+            raise RuntimeError(
+                f"PEAR row sampling disagreed with replicated predictions in "
+                f"{mismatches} token IDs across {group.world_size} TP ranks"
+            )
+        self._tp_sample_checks_left -= 1
+        if group.rank_in_group == 0:
+            rows = pred.numel() if pack is None else min(pack.rows - (pack.bs_graph - bs), pred.numel())
+            logger.info(
+                "PEAR row sampling matched all %d live predictions on %d TP ranks; "
+                "%d checks remaining",
+                rows,
+                group.world_size,
+                self._tp_sample_checks_left,
+            )
 
     def _can_skip_verify_logits(self, batch: ScheduleBatch, sampling_info) -> bool:
         if (
@@ -3364,6 +3400,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                 vocab_sharded=vocab_sharded,
             )
             if vocab_sharded:
+                if self._tp_sample_checks_left > 0:
+                    self._check_vocab_sharded_predictions(
+                        pred, logits_output.next_token_logits, batch, prefix_lens,
+                        tree_step["depth"], draft_input, bs, tree_pack,
+                    )
                 # This batch requested token IDs only. Do not expose a partial
                 # vocabulary through LogitsProcessorOutput to downstream code.
                 logits_output.next_token_logits = None
