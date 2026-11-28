@@ -696,6 +696,8 @@ class Envs:
     SGLANG_ENABLE_METRICS_DEVICE_TIMER = EnvBool(False)
     # Optional per-batch CUDA timing for --sched-trace-dir calibration runs.
     SGLANG_SCHED_TRACE_GPU_TIME = EnvBool(False)
+    # Trace the number of decode tokens retained after stopping for matching request IDs.
+    SGLANG_SCHED_TRACE_RETAINED_RID_PREFIX = EnvStr("")
     # Overlap load-back M0: measurement only.
     # Scheduler phase timers (perf_counter around admission, load-back,
     # result processing; summed into the sched trace's phase_ms and a 60 s

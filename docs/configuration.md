@@ -41,6 +41,7 @@ them in one `Symmetric features:` line at startup.
 | Flag | Description |
 |---|---|
 | `--sched-trace-dir DIR` | Write scheduler step traces for the [planner](dynamic-pd.md). |
+| `SGLANG_SCHED_TRACE_RETAINED_RID_PREFIX` | With scheduler traces enabled, count output tokens retained during each decode step for request IDs starting with this prefix. An empty prefix disables the count. |
 | `--hicache-ratio R` | Host tier size as a multiple of the GPU cache. |
 
 ### Environment

@@ -77,6 +77,7 @@ class IterTraceRecord(msgspec.Struct, gc=False):
     # load waits (whole-op gate or layer parts; arrive before the CPU wait).
     load_stall_gpu_ms: Optional[float] = None
     vision_matmul_flops: int = 0
+    retained_decode_tokens_for_prefix: Optional[int] = None
 
 
 class ReqTraceRecord(msgspec.Struct, gc=False):
@@ -162,6 +163,7 @@ class SchedTracer:
         self, *, trace_dir: str, dp_rank: int, pp_rank: int, dsv4_window: bool = False
     ) -> None:
         self._dsv4_window = dsv4_window
+        self.retained_rid_prefix = envs.SGLANG_SCHED_TRACE_RETAINED_RID_PREFIX.get()
         os.makedirs(trace_dir, exist_ok=True)
         suffix = f"dp{dp_rank}_pp{pp_rank}.pid{os.getpid()}"
         self._iter_file = open(
@@ -286,12 +288,21 @@ class SchedTracer:
             if stall_pairs:
                 self._fwd_stalls[batch.forward_iter] = stall_pairs
 
+    def retained_output_length(self, batch: ScheduleBatch) -> int:
+        """Count visible output IDs without copying a stopped request's token array."""
+        return sum(
+            len(req.output_ids) if req.finished_len is None else min(len(req.output_ids), req.finished_len)
+            for req in batch.reqs
+            if req.rid.startswith(self.retained_rid_prefix)
+        )
+
     def on_batch_result(
         self,
         *,
         batch: ScheduleBatch,
         result,
         num_waiting_reqs: int,
+        retained_output_before: Optional[int] = None,
     ) -> None:
         self._sync_timing_window()
         if batch.forward_iter is None:
@@ -345,6 +356,10 @@ class SchedTracer:
             retract_ct=self._retract_ct,
             new_prefill_tokens=new_prefill_tokens,
             decode_tokens=decode_tokens,
+            retained_decode_tokens_for_prefix=(
+                self.retained_output_length(batch) - retained_output_before
+                if retained_output_before is not None else None
+            ),
             num_correct_drafts=num_correct_drafts,
             spec_num_draft_tokens=spec_num_draft_tokens,
             launch_bs=launch_bs,

@@ -6453,6 +6453,13 @@ class Scheduler(
         batch: ScheduleBatch,
         result: Union[GenerationBatchResult, EmbeddingBatchResult],
     ):
+        retained_output_before = None
+        if (
+            self.sched_tracer is not None
+            and self.sched_tracer.retained_rid_prefix
+            and (batch.forward_mode.is_decode() or batch.forward_mode.is_target_verify())
+        ):
+            retained_output_before = self.sched_tracer.retained_output_length(batch)
         # Flush async trace ops here: in overlap mode this CPU work runs while
         # the next batch's GPU forward is in flight, giving free overlap.
         flush_trace_batch(batch.reqs)
@@ -6524,6 +6531,7 @@ class Scheduler(
                 batch=batch,
                 result=result,
                 num_waiting_reqs=len(self.waiting_queue),
+                retained_output_before=retained_output_before,
             )
 
     def _record_step_counters(
