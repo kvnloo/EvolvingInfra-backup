@@ -944,10 +944,19 @@ class SchedulerSymmetricMixin:
             # same on every rank).
             req.sym_arrival_seq = self._sym_arrival_seq
             self._sym_arrival_seq += 1
-        if is_retracted and req.import_mark is not None:
+        if is_retracted and (
+            req.import_mark is not None or getattr(req, "_symmetric_decode_recompute", False)
+        ):
             # A retracted D-leg already consumed its import; it recomputes
             # locally like any retracted request (fallback ladder).
             req.import_mark = None
+            if getattr(self.tree_cache, "symmetric_decode_capacity", None) is not None:
+                req._symmetric_decode_recompute = True
+                req._sym_recompute_cold = False
+                req._sym_recompute_chunk_limit = None
+                if not hasattr(self, "_symmetric_recompute_pending"):
+                    self._symmetric_recompute_pending = {}
+                self._symmetric_recompute_pending[req.rid] = req
             if getattr(req, "swa_ledger", None) is not None:
                 # DSv4 window residency: the recompute
                 # starts from scratch, so the imported prompt's SWA ledger and

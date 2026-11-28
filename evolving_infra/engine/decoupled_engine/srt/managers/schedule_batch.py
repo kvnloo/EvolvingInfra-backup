@@ -1948,6 +1948,8 @@ class Req(ReqDllmMixin):
         self,
         tree_cache: Optional[BasePrefixCache] = None,
         cow_mamba: Optional[bool] = None,
+        *,
+        prefix_cap: Optional[int] = None,
     ):
         if self.is_dllm():
             self._init_fill_ids_for_dllm()
@@ -1976,6 +1978,8 @@ class Req(ReqDllmMixin):
         # avoiding an O(context) copy per prefill-batch build.
         token_ids_to_match = self.full_untruncated_fill_ids
         key_limit: Optional[int] = self._compute_max_prefix_len(input_len)
+        if prefix_cap is not None:
+            key_limit = min(key_limit, prefix_cap)
 
         # Disable prefix caching when embed overrides are present: same token IDs
         # with different override vectors must not share cached KV values.
@@ -2031,9 +2035,18 @@ class Req(ReqDllmMixin):
                 extend_mrope_positions_for_retracted_request,
             )
 
+            positions = self.multimodal_inputs.mrope_positions
+            if getattr(self, "_symmetric_decode_recompute", False):
+                # Admission can retry or probe more than one checkpoint. Start
+                # from the original image/text axes every time.
+                if positions.shape[-1] == len(self.origin_input_ids) + len(
+                    self.output_ids
+                ):
+                    return
+                positions = positions[:, : len(self.origin_input_ids)]
             self.multimodal_inputs.mrope_positions = (
                 extend_mrope_positions_for_retracted_request(
-                    self.multimodal_inputs.mrope_positions, len(self.output_ids)
+                    positions, len(self.output_ids)
                 )
             )
 

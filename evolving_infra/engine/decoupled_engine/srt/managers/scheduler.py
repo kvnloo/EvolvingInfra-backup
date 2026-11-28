@@ -112,6 +112,7 @@ from decoupled_engine.srt.disaggregation.prefill import (
     maybe_release_metadata_buffer,
 )
 from decoupled_engine.srt.disaggregation.symmetric.late_d_sym import symmetric_late_d_leg_error
+from decoupled_engine.srt.disaggregation.symmetric.recompute import RecomputeAdmission
 from decoupled_engine.srt.disaggregation.symmetric.scheduler_mixin import (
     SchedulerSymmetricMixin,
 )
@@ -5135,12 +5136,26 @@ class Scheduler(
 
         if self.dllm_config is not None:
             new_batch = self.get_new_batch_dllm(running_batch)
-        elif self._should_defer_prefill(running_batch):
-            new_batch = None
         else:
-            prefill_plan = self.get_new_batch_prefill(running_batch)
-            new_batch = prefill_plan.batch_to_run
-            running_batch = prefill_plan.running_batch
+            defer_prefill = self._should_defer_prefill(running_batch)
+            recompute = None
+            pending = getattr(self, "_symmetric_recompute_pending", None)
+            if pending:
+                # Keep the configured decode/prefill cadence and match every
+                # rank's defer decision before entering local admission.
+                defer_prefill = not self.import_queue.consensus.agree(
+                    [int(not defer_prefill)]
+                )[0]
+                while not defer_prefill and pending and recompute is None:
+                    recompute = RecomputeAdmission.begin(self)
+            if defer_prefill:
+                new_batch = None
+            else:
+                prefill_plan = self.get_new_batch_prefill(
+                    running_batch, recompute=recompute
+                )
+                new_batch = prefill_plan.batch_to_run
+                running_batch = prefill_plan.running_batch
 
         need_mlp_sync = self.require_mlp_sync
         if (
@@ -5221,6 +5236,10 @@ class Scheduler(
         # pre-existing from a session). Session-held slots have their own
         # lifecycle and freeing them here causes double-free.
         added = len(adder.can_run_list) > 0 and req is adder.can_run_list[-1]
+        if not added and getattr(adder, "recompute_admission", None) is not None:
+            # The one-request recompute pass restores all staged state after
+            # every rank has reached its decision, including early returns.
+            return
         if not added:
             # init_next_round_input() may stage deferred Mamba COW/clear
             # metadata before add_one_req() rejects the request.
@@ -5234,7 +5253,9 @@ class Scheduler(
 
     @timed_phase("admission_total")
     @sync_debug_site("admission")
-    def get_new_batch_prefill(self, running_batch: ScheduleBatch) -> NextBatchPlan:
+    def get_new_batch_prefill(
+        self, running_batch: ScheduleBatch, *, recompute: Optional[RecomputeAdmission] = None
+    ) -> NextBatchPlan:
         prefill_delayer_single_pass = None
         if self.prefill_delayer:
             # Get max usage across all pools for prefill delay decision
@@ -5248,7 +5269,22 @@ class Scheduler(
         ret, running_batch = self._get_new_batch_prefill_raw(
             prefill_delayer_single_pass=prefill_delayer_single_pass,
             running_batch=running_batch,
+            recompute=recompute,
         )
+        if recompute is not None:
+            if not recompute.voted:
+                # Another rank may already be waiting immediately before the
+                # adder commits its row. Match that round even on early exit.
+                assert ret is None
+                if prefill_delayer_single_pass is not None:
+                    prefill_delayer_single_pass.negotiate_should_allow_prefill(
+                        local_prefillable=False
+                    )
+                recompute.decide()
+            if ret is None:
+                recompute.release_unadmitted_state()
+            if recompute.complete:
+                self._symmetric_recompute_pending.pop(recompute.req.rid, None)
 
         if self.prefill_delayer:
             observed_prefill_bs = prefill_delayer_single_pass.finalize(
@@ -5265,6 +5301,7 @@ class Scheduler(
         self,
         prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor],
         running_batch: ScheduleBatch,
+        recompute: Optional[RecomputeAdmission] = None,
     ) -> Tuple[Optional[ScheduleBatch], ScheduleBatch]:
         # Check if the grammar is ready in the grammar queue
         if self.grammar_manager.has_waiting_grammars():
@@ -5278,6 +5315,10 @@ class Scheduler(
         if running_batch.is_empty():
             # An empty batch has no request left to leave, and only a leaving
             # request clears the flag elsewhere, so admission would stay shut.
+            running_batch.batch_is_full = False
+        if recompute is not None:
+            # The previous rank-local NO_TOKEN verdict must not keep the next
+            # group attempt shut after capacity changes. All gates below rerun.
             running_batch.batch_is_full = False
 
         if (
@@ -5311,11 +5352,12 @@ class Scheduler(
             return None, running_batch
 
         # Get priority queue
-        self.policy.calc_priority(
-            self.waiting_queue,
-            running_batch,
-            processed_tokens=self.processed_tokens_counter,
-        )
+        if recompute is None:
+            self.policy.calc_priority(
+                self.waiting_queue,
+                running_batch,
+                processed_tokens=self.processed_tokens_counter,
+            )
 
         if TEST_RETRACT and running_bs > TEST_RETRACT_NO_PREFILL_BS:
             # If we are testing retraction and the running batch size exceeds
@@ -5330,6 +5372,10 @@ class Scheduler(
             dynamic_size = self.dynamic_chunk_sizer.predict(history_len)
             if dynamic_size is not None:
                 chunked_prefill_size = dynamic_size
+        if recompute is not None:
+            bound = getattr(recompute.req, "_sym_recompute_chunk_limit", None)
+            if bound is not None:
+                chunked_prefill_size = min(bound, chunked_prefill_size or bound)
 
         # Prefill policy
         # Get BLOCK_M from the backend for tile-budget admission logic
@@ -5357,6 +5403,7 @@ class Scheduler(
             waiting_queue_len=len(self.waiting_queue),
             prefill_tile_block_m=prefill_tile_block_m,
         )
+        adder.recompute_admission = recompute
 
         need_mode = getattr(self, "_late_d_need_enabled", False)
         if need_mode:
@@ -5396,7 +5443,7 @@ class Scheduler(
                 )
 
         mamba_allocator = getattr(self.req_to_token_pool, "mamba_allocator", None)
-        if mamba_allocator is not None:
+        if mamba_allocator is not None and recompute is None:
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
         late_queue = self.import_queue
         if late_queue is not None and late_queue.late_d is None:
@@ -5408,6 +5455,8 @@ class Scheduler(
             if need_mode
             else self.waiting_queue
         )
+        if recompute is not None:
+            scan_order = () if recompute.continuing else (recompute.req,)
         buffer_pipeline = self.tree_cache.buffer_pipeline
         # Get requests from the waiting queue to a new prefill batch
         for req in scan_order:
@@ -5441,7 +5490,7 @@ class Scheduler(
                 running_batch.batch_is_full = True
 
             if running_batch.batch_is_full:
-                if not self.enable_priority_preemption or not adder.preempt_to_schedule(
+                if recompute is not None or not self.enable_priority_preemption or not adder.preempt_to_schedule(
                     req
                 ):
                     break
@@ -5466,7 +5515,10 @@ class Scheduler(
                     # marks the staged span below once it is surfaced.
                     req.host_hit_is_storage = False
 
-            req.init_next_round_input(self.tree_cache)
+            if recompute is None:
+                req.init_next_round_input(self.tree_cache)
+            elif not recompute.prepare_input():
+                break
             # Late D, symmetric: the tokens this start must leave to a
             # memory-blocked claim (with escalation); 0 otherwise.
             reserve = (
@@ -5528,7 +5580,7 @@ class Scheduler(
                 self._revert_unadded_mamba(req, adder)
                 break
 
-        if mamba_allocator is not None:
+        if mamba_allocator is not None and recompute is None:
             mamba_allocator.alloc_group_end()
         if routing_tracker is not None:
             routing_tracker.on_admission(self, adder, "after_scan")
@@ -5613,6 +5665,7 @@ class Scheduler(
         # Mixed-style chunked prefill
         if (
             self.is_mixed_chunk
+            and recompute is None
             and not running_batch.is_empty()
             and not (new_batch.return_logprob or running_batch.return_logprob)
             # mix_with_running cats input_ids but not input_embeds — shapes would mismatch

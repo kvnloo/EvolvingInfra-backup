@@ -720,6 +720,7 @@ def mamba_prefill_chunk_grid() -> int:
 
 
 class PrefillAdder:
+    recompute_admission = None
     # Set in __init__; the class default covers adders built without it.
     is_swa_window = False
 
@@ -1116,7 +1117,12 @@ class PrefillAdder:
         evictable KV as free; were that count ever more than eviction can
         free, the request waits in the queue instead of failing the
         allocation of the batch."""
-        if self._pear_gdn_slots is None:
+        if (
+            self._pear_gdn_slots is None
+            or getattr(self, "recompute_admission", None) is not None
+        ):
+            # A retracted D-leg reclaims its pages and states together on all
+            # ranks after they have agreed on the exact EXTEND shape.
             return True
         allocator = self.token_to_kv_pool_allocator
         need = (
@@ -1520,6 +1526,10 @@ class PrefillAdder:
         )
         if not reserved:
             raise RuntimeError("chunked request exceeds the sharded assembly scratch")
+        if self.recompute_admission is not None and not self.recompute_admission.decide(
+            req.prefix_len, new_len, truncated
+        ):
+            return req
         req.extend_end = req.prefix_len + new_len
         self.can_run_list.append(req)
         self._update_prefill_budget(
@@ -1806,7 +1816,11 @@ class PrefillAdder:
             # before the later chunk-budget check rejects admission.
             return AddReqResult.OTHER
 
-        if req.sampling_params.ignore_eos and getattr(self.tree_cache, "disable", True):
+        if (
+            self.recompute_admission is None
+            and req.sampling_params.ignore_eos
+            and getattr(self.tree_cache, "disable", True)
+        ):
             return self.add_one_req_ignore_eos(req, has_chunked_req=has_chunked_req)
 
         # Reserve page_size for page-alignment overhead: the paged allocator may
@@ -2056,6 +2070,10 @@ class PrefillAdder:
             # A load-back can lengthen the extend (a host hit recomputed).
             if not self._pear_gdn_kv_realized(admission.extend_len):
                 return AddReqResult.NO_TOKEN
+            if self.recompute_admission is not None and not self.recompute_admission.decide(
+                admission.prefix_len, admission.extend_len, admission.is_chunked
+            ):
+                return AddReqResult.OTHER
             self._commit_prefill_admission(req, admission, mamba_gap_reserve)
 
         # This verdict controls the next candidate, not the committed request.
