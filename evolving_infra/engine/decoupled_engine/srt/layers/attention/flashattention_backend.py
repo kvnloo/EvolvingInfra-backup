@@ -1989,6 +1989,14 @@ class FlashAttentionBackend(AttentionBackend):
                     softmax_scale=layer.scaling,
                 )
             elif use_cascade_attn:
+                if fa_k_descale is not None:
+                    # FA3 treats each candidate as a separate suffix batch row.
+                    suffix_scale_shape = (
+                        self.forward_metadata_spec_decode_expand.page_table.shape[0],
+                        layer.tp_k_head_num,
+                    )
+                    kwargs["k_descale"] = layer.k_scale.expand(suffix_scale_shape)
+                    kwargs["v_descale"] = layer.v_scale.expand(suffix_scale_shape)
                 o_expand, softmax_lse_expand, *rest_expand = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
                     # The suffix table stores physical token slots, so expose
