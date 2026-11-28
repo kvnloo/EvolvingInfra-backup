@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import logging
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 from http import HTTPStatus
 from typing import (
@@ -111,6 +111,9 @@ class SchedulerRequestReceiver:
     broadcast_readout: Optional[Any] = None
     # Leader-local FIFO, populated between decode launch and result retirement.
     staged_tokenizer_requests: Optional[Deque[Any]] = None
+    shared_decode_ingress: bool = field(
+        default_factory=envs.SGLANG_PEAR_SHARED_DECODE_INGRESS.get
+    )
 
     def stage_decode_tokenizer_input(self, metrics):
         from .overlap_decode_input import OverlapDecodeInput
@@ -171,6 +174,11 @@ class SchedulerRequestReceiver:
             start = time.perf_counter()
             recv_reqs = self._broadcast_reqs_across_ranks(recv_reqs, local_reqs)
             readout.observe(time.perf_counter() - start, has_data)
+
+        if self.shared_decode_ingress and recv_reqs:
+            from decoupled_engine.srt.managers.shared_decode_input import materialize_received
+
+            materialize_received(recv_reqs, get_parallel())
 
         if get_parallel().pp_rank == 0:
             self.unwrap_pickle_wrapper(recv_reqs)

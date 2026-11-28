@@ -63,6 +63,7 @@ from decoupled_engine.srt.managers.schedule_batch import (
     SamplingLogprobsMode,
     get_return_hidden_states_mode,
 )
+from decoupled_engine.srt.managers.shared_decode_input import SharedDecodeInputRef
 from decoupled_engine.srt.multimodal.mm_utils import has_valid_data
 from decoupled_engine.srt.sampling.sampling_mask import SamplingMaskChunk
 from decoupled_engine.srt.sampling.sampling_params import SamplingParams
@@ -1300,6 +1301,8 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # Late D stage 2 per-leg field; see GenerateReqInput.late_d. Last, so a
     # positional (array_like) encoder that predates it still decodes.
     late_d: Optional[dict] = None
+    # Internal tokenizer-to-local-TP descriptor; keep the wire field at the tail.
+    shared_decode_input: Optional[SharedDecodeInputRef] = None
 
     def wrap_pickle_fields(self):
         self.time_stats = wrap_as_pickle(self.time_stats)

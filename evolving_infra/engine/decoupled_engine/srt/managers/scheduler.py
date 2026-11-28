@@ -4060,6 +4060,17 @@ class Scheduler(
                 self.symmetric_reject(req, mark_error)
                 return
 
+            if (
+                isinstance(recv_req.mm_inputs, MMInputsProcessError)
+                and recv_req.shared_decode_input is not None
+            ):
+                from decoupled_engine.srt.managers.shared_decode_input import (
+                    reject_unreadable_import,
+                )
+
+                reject_unreadable_import(self, req, recv_req.mm_inputs.message)
+                return
+
             symmetric = self.disaggregation_mode == DisaggregationMode.SYMMETRIC
             if recv_req.late_d is not None or symmetric:
                 # Late D stage 2: a leg this server cannot bind as a candidate

@@ -2686,6 +2686,9 @@ class Envs:
     # Send the image layout and offset for prepared decode imports. Off
     # keeps the full prompt coordinates and duplicate expanded token IDs.
     SGLANG_PEAR_COMPACT_DECODE_INPUT = EnvBool(False)
+    # Publish long prepared Qwen import bodies once in local tmpfs for all TP
+    # ranks. Off keeps the ordinary tokenizer IPC and TP request broadcast.
+    SGLANG_PEAR_SHARED_DECODE_INGRESS = EnvBool(False)
     # Stage one tokenizer message on the TP leader after a symmetric decode
     # launch. The collective and all control sources stay at the normal tick.
     SGLANG_PEAR_OVERLAP_DECODE_INPUT = EnvBool(False)

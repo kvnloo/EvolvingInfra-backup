@@ -513,6 +513,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
     tokenized_generate_req_type = TokenizedGenerateReqInput
     batch_tokenized_generate_req_type = BatchTokenizedGenerateReqInput
+    _shared_decode_input_publisher = None
 
     # Set by whoever owns the event loop, and left None for Engine and grpc,
     # which own no server. Class-level to leave the frozen __init__ alone.
@@ -726,6 +727,28 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
 
     def init_ipc_channels(self, port_args: PortArgs):
+        if envs.SGLANG_PEAR_SHARED_DECODE_INGRESS.get():
+            parallel = get_parallel()
+            if (
+                get_disagg().disaggregation_mode == "symmetric"
+                and parallel.nnodes == 1
+                and parallel.pp_size == 1
+                and parallel.tp_size > 1
+                and parallel.dp_size == 1
+                and parallel.attn_cp_size == 1
+                and not parallel.attn_dp_enabled
+                and get_serving().tokenizer_worker_num == 1
+                and not self.model_config.requires_mm_token_modalities
+                and not get_mm().enable_broadcast_mm_inputs_process
+                and not envs.SGLANG_RUST_SERVER.get()
+                and envs.SGLANG_USE_PICKLE_IPC.get()
+            ):
+                from decoupled_engine.srt.managers.shared_decode_input import (
+                    SharedDecodeInputPublisher,
+                )
+
+                self._shared_decode_input_publisher = SharedDecodeInputPublisher()
+                logger.info("PEAR decode ingress enabled for long local TP imports")
         context = zmq.asyncio.Context(2)
         self.recv_from_detokenizer = get_zmq_socket(
             context, zmq.PULL, port_args.tokenizer_ipc_name, True
@@ -746,6 +769,25 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             port_args,
             caller="TokenizerManager",
         )
+
+    def _dispatch_tokenized_input(self, obj):
+        publisher = self._shared_decode_input_publisher
+        if publisher is None:
+            return self._dispatch_to_scheduler(obj)
+        if isinstance(obj, TokenizedGenerateReqInput):
+            wire = publisher.prepare(obj)
+            requests = (wire,)
+        elif isinstance(obj, BatchTokenizedGenerateReqInput):
+            requests = [publisher.prepare(req) for req in obj.batch]
+            wire = copy.copy(obj)
+            wire.batch = requests
+        else:
+            return self._dispatch_to_scheduler(obj)
+        try:
+            return self._dispatch_to_scheduler(wire)
+        except BaseException:
+            publisher.discard_unsent(requests)
+            raise
 
     def _dispatch_to_scheduler(self, obj: Any) -> None:
         if self.tokenizer_ipc_name is not None:
@@ -1886,7 +1928,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             tokenized_obj = wrap_shm_features(tokenized_obj)
             time_stats = tokenized_obj.time_stats
             tokenized_obj.wrap_pickle_fields()
-            self._dispatch_to_scheduler(tokenized_obj)
+            self._dispatch_tokenized_input(tokenized_obj)
             self._mark_state_dispatched(tokenized_obj.rid)
             dispatched = True
             dispatch_ready = self.encoder_dispatch_ready.pop(tokenized_obj.rid, None)
@@ -1939,7 +1981,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             else:
                 batch_req = BatchTokenizedEmbeddingReqInput(batch=tokenized_objs)
 
-            self._dispatch_to_scheduler(batch_req)
+            self._dispatch_tokenized_input(batch_req)
             for tokenized_obj in tokenized_objs:
                 self._mark_state_dispatched(tokenized_obj.rid)
             dispatched = True
