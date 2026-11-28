@@ -2100,6 +2100,21 @@ class ImportQueue:
                     **metrics.labels, **{"from": requested}
                 ).inc()
         apply_import_cache_policy(req, policy)
+        if (
+            mark is not None
+            and policy == "retain"
+            and getattr(getattr(self, "tree_cache", None), "pear_input_host_mirror", None) is not None
+        ):
+            # The next unfinished checkpoint is the target's PREBUILT prompt.
+            # Keep missing source fields as a candidate for the common TP vote.
+            req.pear_input_mirror_source = (
+                getattr(final, "owner_peer_kv_addr", None),
+                getattr(final, "owner_cache_epoch", None),
+                mark.transfer_id,
+                mark.attempt_id,
+                req.rid,
+                len(req.origin_input_ids),
+            )
         # Window residency: where the backfill reads the SWA below the tail
         # (None: owner without a servicer, or predating the field).
         req.swa_backfill_source = getattr(final, "owner_peer_kv_addr", None)

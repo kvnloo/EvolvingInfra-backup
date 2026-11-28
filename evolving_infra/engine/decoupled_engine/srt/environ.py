@@ -2718,6 +2718,9 @@ class Envs:
     # verify (at most 16 nodes, sm_90).
     SGLANG_PEAR_TREE_GDN = EnvStr("snapshot")
     # Read and write packed verify rows directly in PEAR GDN kernel B.
+    # On PEAR symmetric TP workers, fill imported prompt target+draft host KV
+    # from the original prefill host. Off uses normal local write-through.
+    SGLANG_PEAR_INPUT_HOST_MIRROR = EnvBool(False)
     SGLANG_PEAR_GDN_PACKED_ROWS = EnvBool(False)
     # Sampled requests in tree mode draw every node's token with the position-keyed
     # exponential race (pear_keyed_sampler.py). Off: tree mode serves greedy requests only.

@@ -121,12 +121,16 @@ class ScheduleBatchDisaggregationDecodeMixin:
         # prebuilt_spec_input (the EAGLE draft input: see eagle_disaggregation).
         with phase("prebuilt_reqs"):
             last_tokens: List[int] = []
+            mirror = getattr(self.tree_cache, "pear_input_host_mirror", None)
             for req in self.reqs:
                 last_tokens.append(req.output_ids[-1])
                 # PREBUILT does not materialize a local SWA branching window.
                 if req.swa_branching_seqlen is not None:
                     req.swa_branching_seqlen = None
-                checkpoint_kv_cache(req, self.tree_cache)
+                if mirror is None:
+                    checkpoint_kv_cache(req, self.tree_cache)
+                else:
+                    mirror.checkpoint_import(req, checkpoint_kv_cache)
                 if req.grammar is not None:
                     # FIXME: this try-except block is for handling unexpected xgrammar issue.
                     try:

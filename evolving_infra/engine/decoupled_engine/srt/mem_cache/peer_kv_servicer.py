@@ -1900,6 +1900,12 @@ class PeerKVServicer:
                 outbox.extend(kept)
 
     def _handle_lookup(self, msg: Dict[str, Any]) -> Dict[str, Any]:
+        expected_epoch = msg.get("expected_owner_cache_epoch")
+        if expected_epoch is not None and (
+            not callable(getattr(self, "mirror_cache_epoch", None))
+            or self.mirror_cache_epoch() != expected_epoch
+        ):
+            return {"ok": False, "error": "owner cache lifetime changed"}
         self._touch_note_lookup(msg)
         if msg.get("require_complete_endpoint") is True:
             return self._handle_complete_lookup(msg)

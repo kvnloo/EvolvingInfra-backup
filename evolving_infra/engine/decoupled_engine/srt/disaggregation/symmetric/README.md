@@ -151,3 +151,25 @@ A correct return shows three stages: D's peer reads of the KV bytes, P's CPU
 commit of the returned tokens, and a later request that reports those tokens
 as host hits. A notification alone is not commit proof. Decode host return has
 no GPU validation in this repository.
+
+### PEAR prompt pages in decode HiCache
+
+Set `SGLANG_PEAR_INPUT_HOST_MIRROR=1` on every prefill and decode TP rank
+with the PEAR GDN cache, the draft HiCache pool, write-through, and peer-KV
+storage/servicer enabled. The default is off. The final decode worker can
+lease already published input pages from the prefill worker's host. Each
+decode rank reads its corresponding prefill rank's target and draft KV into
+local host slots. The existing GPU handoff delivers the tokens needed by
+forward. The local writer saves missing pages, generated suffixes and GDN
+states. An owner restart, an unavailable grant, or a two-second deadline
+leaves the local writer responsible for the missing pages. One operation
+can retain up to 262,144 missing prompt tokens per decode worker.
+
+Each decode rank logs `PEAR_INPUT_HOST_MIRROR` after an eligible import or
+its local fallback. `target_committed_pages/bytes` and
+`draft_committed_pages/bytes` count fresh local radix entries backed by a
+completed peer read. `local_d2h_pages`, `local_target_d2h_bytes`,
+`local_draft_d2h_bytes` and `local_gdn_d2h_slots` count accepted local
+write submissions for the deferred action. The request and operation IDs
+link these records to peer storage traces. Count logical pages once per TP
+group and sum physical byte counts across ranks.

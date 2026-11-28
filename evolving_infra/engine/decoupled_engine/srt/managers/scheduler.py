@@ -3325,6 +3325,17 @@ class Scheduler(
             demote_role=self.server_args.disaggregation_mode,
         )
         self.tree_cache.attach_peer_kv_servicer(self.peer_kv_servicer)
+        if (
+            getattr(self.tree_cache, "pear_input_host_mirror", None) is not None
+            and getattr(self, "export_table", None) is not None
+        ):
+            # init_disaggregation builds the table before the peer servicer is
+            # attached. Only advertise the P host after its pools/epoch exist.
+            from decoupled_engine.srt.disaggregation.symmetric.planes import advertised_host
+
+            self.export_table.owner_peer_kv_addr = (
+                f"{advertised_host(self.server_args)}:{self.server_args.peer_kv_servicer_port}"
+            )
         if envs.SGLANG_PEER_KV_PUSH_FAST.get():
             # Start line of SGLANG_PEER_KV_PUSH_FAST (the servicer owner rank).
             logger.info(

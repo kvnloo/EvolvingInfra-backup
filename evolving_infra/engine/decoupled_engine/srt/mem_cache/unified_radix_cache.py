@@ -1120,6 +1120,22 @@ class UnifiedRadixCache(BasePrefixCache):
             nonce = values[0]
         self._host_return_boot = nonce
         self._host_return_generation = 0
+        if envs.SGLANG_PEAR_INPUT_HOST_MIRROR.get():
+            from decoupled_engine.srt.mem_cache.pear_input_host_mirror import (
+                PearInputHostMirror,
+            )
+
+            ready = servicer is not None and PearInputHostMirror.supported(self)
+            if self._has_tp_peers():
+                readiness = torch.tensor(int(ready), dtype=torch.int32)
+                self._all_reduce_attn_groups(readiness, torch.distributed.ReduceOp.MIN)
+                ready = bool(readiness.item())
+            if ready:
+                servicer.mirror_cache_epoch = lambda: self.host_return_epoch
+                self.pear_input_host_mirror = PearInputHostMirror(self)
+                logger.info("PEAR_INPUT_HOST_MIRROR_SETUP ready=1")
+            else:
+                logger.warning("PEAR_INPUT_HOST_MIRROR_SETUP ready=0 (unsupported host pools or backend)")
         self._tp_digest_mode_cached = None
         # Fail fast if the host-pool geometry the PageSlotAllocator relies on
         # (size, reserve) is not identical on every TP rank.
@@ -1198,8 +1214,11 @@ class UnifiedRadixCache(BasePrefixCache):
         if not getattr(self, "_peer_kv_tp_participant", False):
             return False
         servicer = getattr(self, "peer_kv_servicer", None)
-        return (servicer is not None and servicer.has_cache_events()) or bool(
-            self._host_return_expirations()
+        mirror = getattr(self, "pear_input_host_mirror", None)
+        return (
+            (servicer is not None and servicer.has_cache_events())
+            or bool(self._host_return_expirations())
+            or (mirror is not None and mirror.expired_event() is not None)
         )
 
     def _drain_peer_cache_events(self) -> None:
@@ -1212,13 +1231,18 @@ class UnifiedRadixCache(BasePrefixCache):
         servicer = self.peer_kv_servicer
         events = servicer.drain_cache_events() if servicer is not None else []
         events.extend(self._host_return_expirations())
+        mirror = getattr(self, "pear_input_host_mirror", None)
+        if mirror is not None and (event := mirror.expired_event()) is not None:
+            events.append(event)
         for group in self._peer_control_groups():
             gathered = [None] * torch.distributed.get_world_size(group)
             torch.distributed.all_gather_object(gathered, events, group=group)
             events = [event for batch in gathered for event in batch]
         for event in events:
             kind = event.get("type")
-            if kind == "host_return_request":
+            if kind == "pear_input_mirror_timeout" and mirror is not None:
+                mirror.expire(event["operation_id"])
+            elif kind == "host_return_request":
                 self._begin_host_return_import(event)
             elif kind == "host_return_done":
                 if event["operation_id"] in getattr(self, "_host_returns", {}):
@@ -1576,6 +1600,9 @@ class UnifiedRadixCache(BasePrefixCache):
             self._finish_host_return(oid)
         self._host_return_tokens = 0
         self._host_returns_dirty = False
+        mirror = getattr(self, "pear_input_host_mirror", None)
+        if mirror is not None:
+            mirror.clear()
 
     # ------------------------------------------------------------------
     # TP structural digest (detects TP rank divergence). Every structural input to
@@ -2413,7 +2440,7 @@ class UnifiedRadixCache(BasePrefixCache):
         same_params=["len(params.key)"],
         same_results=["result.prefix_len"],
     )
-    def insert(self, params: InsertParams) -> InsertResult:
+    def insert(self, params: InsertParams, *, mirror_capture=None) -> InsertResult:
         self._resolve_active_components(params.active_components)
         if params.active_components is not None and self.enable_session_radix_cache:
             raise ValueError(
@@ -2428,11 +2455,21 @@ class UnifiedRadixCache(BasePrefixCache):
             self.buffer_pipeline.begin_insert_walk()
         # External linker offloads (BackupKV) issued by this insert carry its session.
         self.insert_session_id = params.session_id
+        deferred_backup = None
         # Pump the resumable insert, applying each step's actions at its barrier.
         try:
             step = self.tree_core.begin_insert(params)
             while True:
-                self._apply_cache_actions(step.actions)
+                actions = step.actions
+                if (
+                    mirror_capture is not None
+                    and step.result is not None
+                    and actions
+                    and isinstance(actions[-1], BackupKV)
+                ):
+                    deferred_backup = actions[-1]
+                    actions = actions[:-1]
+                self._apply_cache_actions(actions)
                 if step.result is not None:
                     # Walk actions flow through the steps; the result is action-free.
                     assert not step.result.cache_actions
@@ -2447,6 +2484,10 @@ class UnifiedRadixCache(BasePrefixCache):
                 self.insert_session_id = None
             if self.buffer_pipeline is not None:
                 self.buffer_pipeline.end_insert_walk()
+        if mirror_capture is not None:
+            # Record the deferred CPU action. All TP ranks vote after their
+            # PREBUILT checkpoint returns, including a rank that skipped insert.
+            mirror_capture.append((params.key, result.last_device_node, deferred_backup))
         gate = getattr(self.tree_core.kv_events, "d_role_gate", None)
         if gate is not None and gate.depth == 0 and result.last_device_node is not None:
             # SGLANG_SYMMETRIC_SKIP_D_ROLE_KV_EVENTS: an insert outside D-role
@@ -3233,7 +3274,11 @@ class UnifiedRadixCache(BasePrefixCache):
                     (end - shift) // page * page for end in chunk_ends
                 ]
                 req.release_insert_chunk_ends = None  # used once
-        result = self.insert(insert_params)
+        mirror_capture = getattr(req, "pear_input_mirror_capture", None)
+        if mirror_capture is not None and not is_finished:
+            result = self.insert(insert_params, mirror_capture=mirror_capture)
+        else:
+            result = self.insert(insert_params)
 
         if drops_incoming_swa:
             # The tree retains only FULL slots. Drop request-owned SWA
@@ -3784,7 +3829,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
     @timed_phase("tree.kv_backup_submit")
     def _execute_and_commit_kv_backup(
-        self, action: BackupKV, write_back: bool = False
+        self, action: BackupKV, write_back: bool = False, *, mirror_writes=None
     ) -> int:
         """Run a backup action top-down, stopping at the first failed backup."""
         if self.buffer_pipeline is not None:
@@ -3829,6 +3874,12 @@ class UnifiedRadixCache(BasePrefixCache):
                         action.node_ids[-1], after_next_result=True
                     )
                 return 0
+            if mirror_writes is not None:
+                # write() accepted the device-to-host submission. A failed
+                # allocation or an already-backed node never reaches this point.
+                mirror_writes["local_kv_d2h_tokens"] += len(host_indices)
+                for transfer in comp_xfers.get(ComponentType.MAMBA, ()):
+                    mirror_writes["local_gdn_d2h_slots"] += len(transfer.device_indices)
             self.tree_core.commit_backup(node_id, host_indices, comp_xfers)
             lock_params = None
             if not write_back:
@@ -4398,6 +4449,7 @@ class UnifiedRadixCache(BasePrefixCache):
         storage_hit_end: Optional[int] = None,
         kv_pull_hint: Optional[dict] = None,
         kv_session_registration=None,
+        pear_input_full_only: bool = False,
     ) -> Optional[bool]:
         if not self.enable_storage or self.cache_controller is None:
             return
@@ -4478,7 +4530,9 @@ class UnifiedRadixCache(BasePrefixCache):
         )
         comp_xfers: dict[ComponentType, list[PoolTransfer]] = {}
         for ct in self.tree_components:
-            if ct == BASE_COMPONENT_TYPE:
+            if ct == BASE_COMPONENT_TYPE or pear_input_full_only:
+                # Input mirror fetches FULL plus its ALL_PAGES draft sidecar.
+                # GDN comes from the original local checkpoint write below.
                 continue
             # Size the component's staging now; it is allocated at hit time,
             # next to the KV staging, so the query holds no host memory.
@@ -6139,6 +6193,7 @@ class UnifiedRadixCache(BasePrefixCache):
             "load_back": len(self.ongoing_load_back),
             "prefetch": len(self.ongoing_prefetch),
             "host_return": len(getattr(self, "_host_returns", {})),
+            "pear_input_host_mirror": int(getattr(getattr(self, "pear_input_host_mirror", None), "job", None) is not None),
             "host_return_import": len(getattr(self, "_host_return_imports", {})),
             "peer_events": int(self._peer_control_pending()),
             "backup": len(self.ongoing_backup),
@@ -6593,6 +6648,7 @@ class UnifiedRadixCache(BasePrefixCache):
             + len(getattr(cc, "load_queue", ()))
             + len(self.ongoing_write_through)
             + len(self.ongoing_load_back)
+            + int(getattr(getattr(self, "pear_input_host_mirror", None), "job", None) is not None)
             + len(getattr(self, "_host_returns", {}))
             + len(getattr(self, "_host_return_imports", {}))
             + int(self._peer_control_pending())
@@ -6758,6 +6814,9 @@ class UnifiedRadixCache(BasePrefixCache):
             if getattr(self, "_peer_cache_has_work", False) and not skip_sync:
                 self._drain_peer_cache_events()
             self._advance_host_returns()
+            mirror = getattr(self, "pear_input_host_mirror", None)
+            if mirror is not None:
+                mirror.advance()
         if pipelined and not skip_sync:
             self._start_pipelined_sync()
         if self.enable_storage_metrics and self.storage_metrics_collector is not None:

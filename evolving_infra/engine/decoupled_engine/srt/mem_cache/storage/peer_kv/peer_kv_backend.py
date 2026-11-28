@@ -689,6 +689,8 @@ class PeerKVBackend(HiCacheStorage):
             "req_id": self._req_id_from(extra_info),
             **self._trace_context_from(extra_info),
         }
+        if hint.get("owner_cache_epoch"):
+            message["expected_owner_cache_epoch"] = hint["owner_cache_epoch"]
         if require_complete_endpoint:
             message["require_complete_endpoint"] = True
         if require_full_swa_prefix:
