@@ -14,8 +14,8 @@ def widen_decode_ids(padded):
     # packed native int32 input without boxing every token in Python.
     import numpy as np
 
-    ids = array("q")
-    ids.frombytes(np.frombuffer(padded, dtype=np.intc).astype(np.int64))
+    ids = array("q", [0]) * len(padded)
+    np.copyto(np.frombuffer(ids, dtype=np.int64), np.frombuffer(padded, dtype=np.intc))
     return ids
 
 

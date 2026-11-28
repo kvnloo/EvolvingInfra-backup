@@ -120,3 +120,23 @@ def test_leader_stages_only_tokenizer_socket_and_preserves_control_order(monkeyp
         ("demote", "touch"), ("first", "second"), ("rpc-request",),
     ]
     assert sum(isinstance(event, tuple) and event[0] == "broadcast" for event in events) == 3
+
+
+@pytest.mark.parametrize("prefix", [[], [81, 82]])
+def test_real_processor_output_survives_tp_pickle_and_admission(prefix):
+    schedule = pytest.importorskip("decoupled_engine.srt.managers.schedule_batch")
+    scheduler = pytest.importorskip("decoupled_engine.srt.managers.scheduler").Scheduler
+    ids = [23, 536870913, 26]
+    mm = schedule.MultimodalProcessorOutput(mm_items=[], padded_input_ids=ids)
+    req = SimpleNamespace(input_ids=array("q", [23, 24, 26]), kv_import={"mode": "pull"}, mm_inputs=mm)
+    stage, _, _, _ = make_stage([req])
+    stage.prefetch()
+    broadcast = pickle.dumps([stage.pending.popleft()])
+    for rank in range(4):
+        delivered, = pickle.loads(broadcast)
+        output = SimpleNamespace(origin_input_ids=array("q", prefix) + delivered.input_ids)
+        image_inputs = schedule.MultimodalInputs.from_processor_output(delivered.mm_inputs)
+        assert scheduler._try_apply_padded_mm_input_ids(delivered, output, image_inputs)
+        assert output.origin_input_ids == array("q", prefix + ids)
+        output.origin_input_ids[-1] = rank
+        assert list(delivered.mm_inputs.padded_input_ids) == ids
