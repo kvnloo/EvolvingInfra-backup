@@ -1365,6 +1365,7 @@ class ImportQueue:
             self.req_to_token_pool.free(req)
             req.kv_committed_len = 0
             req.kv.mark_kv_released()
+            req.kv.cache_protected_len = 0
             req.prefix_len = 0
             if kv_loc is not None:
                 raise ImportPreallocRetry("a TP peer could not allocate the import's KV pages")

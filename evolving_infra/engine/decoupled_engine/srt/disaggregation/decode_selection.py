@@ -103,9 +103,8 @@ def update_step_ewma(scheduler, step_us, batch_size, alpha=.1):
 # decode_capacity.rs) reads allocated_requests / allocated_rooms /
 # allocated_context_tokens / allocatable_tokens / free_gpu_tokens /
 # output_reserve_tokens / page_size. A symmetric worker reports them from its
-# own pool through its ImportQueue, with the admission rule that its late-D
-# walk applies (ImportQueue._late_need_and_budgets), so "fits" in the router
-# means "the walk admits it on this tick" for the same state.
+# responding rank's pool through its ImportQueue. The import walk compares
+# the same per-request need with the minimum capacity across its TP ranks.
 
 # Late-D states of an ImportQueue.pending entry that are committed to this
 # worker but hold no pages yet. DEFERRED (candidate, not bound) and RELEASED
