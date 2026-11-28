@@ -174,7 +174,9 @@ class SchedTracer:
         self._launch_features = {}
         self._vision_work = {}
         self._gpu_intervals = {}
-        self._gpu_timing = envs.SGLANG_SCHED_TRACE_GPU_TIME.get()
+        self._gpu_window_state = PHASES.window_state
+        self._gpu_timing = (self._gpu_window_state[0] if self._gpu_window_state is not None
+                            else envs.SGLANG_SCHED_TRACE_GPU_TIME.get())
         # Set by the scheduler with SGLANG_DSA_HOST_DEDUP_LOAD_TIMING:
         # () -> load-back ops in flight at launch (logging only).
         self.loads_probe = None
@@ -184,20 +186,33 @@ class SchedTracer:
         self.stall_probe = None
         self._fwd_stalls = {}
 
+    def _sync_timing_window(self) -> None:
+        # Scheduler thread owns CUDA event references. Never free them in the
+        # poller and never connect two windows with one apparent GPU gap.
+        state = PHASES.window_state
+        if state is not self._gpu_window_state:
+            self._gpu_window_state = state
+            self._gpu_timing = state[0]
+            self._prev_gpu_end = None
+            self._gpu_intervals.clear()
+
     def on_retract(self, *, num_reqs: int) -> None:
         self._retract_ct += num_reqs
 
     @property
     def gpu_timing_enabled(self) -> bool:
+        self._sync_timing_window()
         return self._gpu_timing
 
     def gpu_events(self, forward_iter):
         """The (start, end) CUDA events of a pass whose record is not emitted
         yet (SGLANG_SCHED_TRACE_GPU_TIME), or None. Read-only: the opt-in
         prefill state push queries them without a synchronization."""
+        self._sync_timing_window()
         return self._gpu_intervals.get(forward_iter)
 
     def on_run_batch(self, batch: ScheduleBatch, stream=None) -> None:
+        self._sync_timing_window()
         # Called from Scheduler.run_batch right after forward_iter is set, so
         # a request finishing on its last prefill pass still records that pass
         # before its finish record is emitted.
@@ -254,6 +269,7 @@ class SchedTracer:
             self._gpu_intervals[batch.forward_iter] = (start, end)
 
     def on_forward_end(self, batch: ScheduleBatch, stream=None) -> None:
+        self._sync_timing_window()
         vision = self._vision_work.get(batch.forward_iter)
         if vision is not None:
             # Capture before another overlapping forward changes the same Req.
@@ -277,6 +293,7 @@ class SchedTracer:
         result,
         num_waiting_reqs: int,
     ) -> None:
+        self._sync_timing_window()
         if batch.forward_iter is None:
             return
         mode = batch.forward_mode

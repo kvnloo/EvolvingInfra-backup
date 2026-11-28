@@ -199,6 +199,9 @@ def main() -> int:
     client, writer = trie.client.Client, trie.client_lifecycle.ClientLifecycleWriter
     config = prepared_replay.Config(**settings)
     prepared_replay.install(client, config)
+    if os.environ.get("PEAR_CAPTURE_REQUESTS") == "1":
+        import pear_request_archive
+        pear_request_archive.install(client, output.parent / "request-archive" / str(record["process"]))
     if record["processes"] > 1:
         replay_agent_identity.PROCESS = f"process-{record['process']}:"
     replay_agent_identity.install(client, writer)

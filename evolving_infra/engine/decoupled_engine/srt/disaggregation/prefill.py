@@ -1236,7 +1236,7 @@ class SchedulerDisaggregationPrefillMixin(NeedAdmissionMixin):
                         # launch). Push rank only; last_processed stays False.
                         push_only = state_push.launch_now_then(self, batch)
                     if trigger is not None:
-                        _t_rp = PHASES.start()
+                        _t_rp = time.perf_counter()  # result_first also consumes this timestamp
                         tmp_batch, tmp_result = self.result_queue.popleft()
                         self.process_batch_result(tmp_batch, tmp_result)
                         PHASES.stop("reorder_prev_result", _t_rp)  # RP (R9)
@@ -1806,7 +1806,7 @@ class SchedulerDisaggregationPrefillMixin(NeedAdmissionMixin):
         ):
             if req.inflight_middle_chunks <= 0:
                 req.time_stats.set_prefill_finished_time()
-                if PHASES.enabled:
+                if PHASES.enabled and _t_entry >= PHASES._window_started:
                     PHASES.count(
                         "result_stamp_offset_ms",
                         (time.perf_counter() - _t_entry) * 1e3,

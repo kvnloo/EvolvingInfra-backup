@@ -2431,10 +2431,10 @@ class Scheduler(
         kv_events_end_pass = kv_events_end_pass_hook(self)
         # SGLANG_SCHED_PHASE_TIMERS: loop steps as loop.* phases (launch gap
         # attribution); off: one local bool test per step.
-        timers_on = PHASES.enabled
         _t = 0.0
 
         while True:
+            timers_on = PHASES.enabled
             if self.gracefully_exit:
                 if host_prefetch is not None:
                     host_prefetch.finish()
@@ -3514,8 +3514,9 @@ class Scheduler(
         # mirroring the request-time-stats gate in SchedulerOutputStreamer.
         self.sched_tracer = None
         # M0 phase timers: TP0 logs the 60 s summary (no-op with the flag off).
-        PHASES.log_summary = get_parallel().attn_tp_rank == 0
+        PHASES.log_summary = get_parallel().attn_tp_rank == 0 or bool(PHASES.window_path)
         PHASES.rank_label = f"tp{get_parallel().tp_rank}"
+        PHASES.start_window_watcher()
         if PHASES.enabled:
             # GIL hand-off: a thread that waits for the GIL forces a switch
             # only after this interval (CPython default 5 ms).

@@ -34,6 +34,8 @@ from __future__ import annotations
 import contextlib
 import functools
 import logging
+import math
+import os
 import sys
 import threading
 import time
@@ -74,8 +76,13 @@ def apply_gil_switch_interval(value: Optional[float]) -> Tuple[float, bool]:
 class PhaseTimers:
     """Per-phase perf_counter totals; cheap no-ops when disabled."""
 
-    def __init__(self, enabled: bool):
-        self.enabled = bool(enabled)
+    def __init__(self, enabled: bool, window_path=None):
+        self.window_path = window_path
+        # Replacing this tuple publishes a distinct epoch to the scheduler.
+        self.window_state = (False, 0) if window_path else None
+        self._window_started = 0.0
+        self._window_thread = None
+        self.enabled = bool(enabled) and not window_path
         self.log_summary = False  # set on TP0 by the scheduler
         self._lock = threading.Lock()
         self._since_take: Dict[str, List[float]] = {}  # name -> [n, sum_ms, max_ms]
@@ -95,18 +102,57 @@ class PhaseTimers:
         self._gap_lines = 0
         self._gap_suppressed = 0
 
-    @staticmethod
-    def start() -> float:
-        return time.perf_counter()
+    def set_window(self, active: bool) -> None:
+        if self.window_state is None or self.enabled == active:
+            return
+        with self._lock:
+            self.enabled = False
+            self._since_take.clear()
+            self._since_log.clear()
+            self._counts.clear()
+            self._last_launch_end = self._since_launch = None
+            self._gap_lines = self._gap_suppressed = 0
+            self._t_log = self._gap_window_t = time.monotonic()
+            self._window_started = time.perf_counter()
+            self.window_state = (active, self.window_state[1] + 1)
+            self.enabled = active
+        logger.info("PEAR scheduler timing window %s rank=%s epoch=%d",
+                    "on" if active else "off", self.rank_label, self.window_state[1])
+
+    def poll_window(self) -> None:
+        try:
+            with open(self.window_path, encoding="ascii") as source:
+                until = float(source.read(64).strip())
+            active = math.isfinite(until) and time.time() < until
+        except (OSError, ValueError):
+            active = False
+        self.set_window(active)
+
+    def start_window_watcher(self) -> None:
+        if self.window_path and self._window_thread is None:
+            def watch():
+                while True:
+                    self.poll_window()
+                    time.sleep(1.0)
+
+            self._window_thread = threading.Thread(
+                target=watch, name="pear-sched-timing", daemon=True
+            )
+            self._window_thread.start()
+
+    def start(self) -> float:
+        return time.perf_counter() if self.enabled else 0.0
 
     def stop(self, name: str, t0: float) -> None:
-        if self.enabled:
-            self.add(name, (time.perf_counter() - t0) * 1e3)
+        if self.enabled and t0 >= self._window_started:
+            self.add(name, (time.perf_counter() - t0) * 1e3, started=t0)
 
-    def add(self, name: str, ms: float) -> None:
+    def add(self, name: str, ms: float, *, started: Optional[float] = None) -> None:
         if not self.enabled:
             return
         with self._lock:
+            if not self.enabled or (started is not None and started < self._window_started):
+                return
             for table in (self._since_take, self._since_log):
                 s = table.setdefault(name, [0, 0.0, 0.0])
                 s[0] += 1
@@ -165,11 +211,13 @@ class PhaseTimers:
             ", ".join(parts) or "no timed phase",
         )
 
-    def launch_end(self) -> None:
+    def launch_end(self, state=None) -> None:
         """Called when a forward launch returns; opens the next gap window."""
         if not self.enabled:
             return
         with self._lock:
+            if state is not self.window_state or not self.enabled:
+                return
             self._last_launch_end = time.perf_counter()
             self._since_launch = {}
 
@@ -222,7 +270,9 @@ class PhaseTimers:
         logger.info("Scheduler phase timers over %.0f s: %s", dt, "; ".join(parts))
 
 
-PHASES = PhaseTimers(_env_flag("SGLANG_SCHED_PHASE_TIMERS"))
+PHASES = PhaseTimers(
+    _env_flag("SGLANG_SCHED_PHASE_TIMERS"), os.getenv("PEAR_SCHED_TIMING_WINDOW_FILE")
+)
 
 
 class _Span:
@@ -238,7 +288,7 @@ class _Span:
         return self
 
     def __exit__(self, *exc) -> bool:
-        self.timers.add(self.name, (time.perf_counter() - self.t0) * 1e3)
+        self.timers.stop(self.name, self.t0)
         return False
 
 
@@ -258,11 +308,14 @@ def launch_marker(*, timers: Optional[PhaseTimers] = None) -> Callable:
     t = PHASES if timers is None else timers
 
     def deco(fn):
-        if not t.enabled:
+        if not t.enabled and not t.window_path:
             return fn
 
         @functools.wraps(fn)
         def wrapper(self, batch, *args, **kwargs):
+            if not t.enabled:
+                return fn(self, batch, *args, **kwargs)
+            state = t.window_state
             mode = getattr(getattr(batch, "forward_mode", None), "name", "?")
             bs = len(getattr(batch, "reqs", ()) or ())
             t.launch_begin(
@@ -272,7 +325,7 @@ def launch_marker(*, timers: Optional[PhaseTimers] = None) -> Callable:
             try:
                 return fn(self, batch, *args, **kwargs)
             finally:
-                t.launch_end()
+                t.launch_end(state)
 
         return wrapper
 
@@ -285,16 +338,18 @@ def timed_phase(name: str, *, timers: Optional[PhaseTimers] = None) -> Callable:
     t = PHASES if timers is None else timers
 
     def deco(fn):
-        if not t.enabled:
+        if not t.enabled and not t.window_path:
             return fn
 
         @functools.wraps(fn)
         def wrapper(*args, **kwargs):
+            if not t.enabled:
+                return fn(*args, **kwargs)
             t0 = time.perf_counter()
             try:
                 return fn(*args, **kwargs)
             finally:
-                t.add(name, (time.perf_counter() - t0) * 1e3)
+                t.stop(name, t0)
 
         return wrapper
 

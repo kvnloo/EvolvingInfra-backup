@@ -4110,10 +4110,10 @@ class SchedulerDisaggregationDecodeMixin:
         # SGLANG_SCHED_PHASE_TIMERS: the loop steps as loop.* / std.* phases
         # (launch gap attribution, as the symmetric overlap loop); off: one
         # local bool test per step.
-        timers_on = PHASES.enabled
         _t = 0.0
 
         while True:
+            timers_on = PHASES.enabled
             if self.gracefully_exit:
                 break
 

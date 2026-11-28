@@ -647,6 +647,8 @@ class Driver:
                 n_gpus = 4 * sum(1 for w in ws.values() if w.get("kind") == "symmetric")
                 env = os.environ | {"NO_PROXY": "*", "no_proxy": "*", "PYTHONPATH": f"{ps.TRIE_SRC}:{ps.DEV}",
                                     "EVOLVING_INFRA_REPLAY": json.dumps(ps.replay_env(self.ips, phase.get("kv_session_retention", False)))}
+                if st.get("capture_request_ids"):
+                    env["PEAR_CAPTURE_REQUESTS"] = "1"
                 procs, logs = [], []
                 for i in range(int(st.get("processes", 1))):
                     cmd = ps.trie_command(st, str(out), i, n_gpus)
