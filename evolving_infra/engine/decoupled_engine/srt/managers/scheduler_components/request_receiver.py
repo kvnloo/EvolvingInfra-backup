@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import partial
 from http import HTTPStatus
 from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    Deque,
     Dict,
     List,
     Optional,
@@ -107,6 +109,18 @@ class SchedulerRequestReceiver:
     # the seconds of each request broadcast by payload, and the pickled bytes
     # the source sent.
     broadcast_readout: Optional[Any] = None
+    # Leader-local FIFO, populated between decode launch and result retirement.
+    staged_tokenizer_requests: Optional[Deque[Any]] = None
+
+    def stage_decode_tokenizer_input(self, metrics):
+        from .overlap_decode_input import OverlapDecodeInput
+
+        stage = OverlapDecodeInput(
+            partial(sock_recv, self.recv_from_tokenizer, zmq.NOBLOCK),
+            zmq.ZMQError,
+            metrics,
+        )
+        return replace(self, staged_tokenizer_requests=stage.pending), stage
 
     def recv_limit_reached(self, num_recv_reqs: int) -> bool:
         if self.max_recv_per_poll < 0:
@@ -193,7 +207,10 @@ class SchedulerRequestReceiver:
                     try:
                         if self.recv_limit_reached(len(recv_reqs)):
                             break
-                        recv_req = sock_recv(self.recv_from_tokenizer, zmq.NOBLOCK)
+                        if self.staged_tokenizer_requests:
+                            recv_req = self.staged_tokenizer_requests.popleft()
+                        else:
+                            recv_req = sock_recv(self.recv_from_tokenizer, zmq.NOBLOCK)
                     except zmq.ZMQError:
                         break
                     recv_reqs.append(recv_req)

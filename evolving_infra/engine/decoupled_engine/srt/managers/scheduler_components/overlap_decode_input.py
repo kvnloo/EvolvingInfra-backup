@@ -1,59 +1,62 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The evolving-infra Authors
 # SPDX-License-Identifier: Apache-2.0
-"""Receive the next TP input tick while a symmetric decode forward is running."""
-import dataclasses
+"""Stage one local tokenizer message on the TP leader during a decode forward."""
 import logging
 import time
 from array import array
-
+from collections import deque
 
 logger = logging.getLogger(__name__)
 
 
+def widen_decode_ids(padded):
+    # The scheduler owns a writable int64 array on each rank. Convert the
+    # packed native int32 input without boxing every token in Python.
+    import numpy as np
+
+    ids = array("q")
+    ids.frombytes(np.frombuffer(padded, dtype=np.intc).astype(np.int64))
+    return ids
+
+
 class OverlapDecodeInput:
-    def __init__(self, receiver, metrics):
-        self.sink = receiver.step_sync_flag_sink
-        self.flag = None
-        self.receiver = (
-            dataclasses.replace(receiver, step_sync_flag_sink=self._save_flag)
-            if self.sink is not None else receiver
-        )
+    def __init__(self, read_one, would_block, metrics):
+        self.read_one = read_one
+        self.would_block = would_block
         self.metrics = metrics
-        self.pending = None
+        self.pending = deque()
         self.ticks = 0
         self.messages = 0
         self.padded = 0
 
-    def _save_flag(self, flag):
-        # A HiCache flag belongs to the step that dispatches the requests.
-        # The result currently being retired still uses this step's flag.
-        self.flag = flag
-
     def prefetch(self):
-        if self.pending is not None:
-            raise RuntimeError("decode input tick already prefetched")
-        start = time.monotonic_ns()
-        self.pending = self.receiver.recv_requests()
-        for req in self.pending:
-            mm = getattr(req, "mm_inputs", None)
-            if getattr(req, "kv_import", None) is not None and getattr(mm, "padded_input_ids", None) is not None:
-                # Keep the source list intact, as on the ordinary dispatch
-                # path. Each TP rank needs its own mutable array on admission.
-                mm._decode_padded_ids = array("q", mm.padded_input_ids)
-                self.padded += 1
-        if self.pending:
-            self.metrics.record_scheduler_active(start)
         self.ticks += 1
-        self.messages += len(self.pending)
+        if not self.pending:
+            start = time.monotonic_ns()
+            try:
+                req = self.read_one()
+            except self.would_block:
+                req = None
+            else:
+                self.pending.append(req)
+                self.messages += 1
+        else:
+            req = None
+        if req is not None:
+            mm = getattr(req, "mm_inputs", None)
+            ids = getattr(mm, "padded_input_ids", None)
+            if getattr(req, "kv_import", None) is not None and isinstance(ids, list):
+                try:
+                    mm.padded_input_ids = array("i", ids)
+                except OverflowError:
+                    # A model can supply 64-bit pad values. The ordinary
+                    # admission path already supports them.
+                    pass
+                else:
+                    self.padded += 1
+            self.metrics.record_scheduler_active(start)
         if self.ticks == 1 or self.ticks % 1024 == 0:
-            logger.info("PEAR decode input overlap ticks=%d messages=%d prepared_arrays=%d",
-                        self.ticks, self.messages, self.padded)
-
-    def take(self):
-        requests = self.pending
-        if requests is not None:
-            if self.sink is not None:
-                self.sink(self.flag)
-            self.pending = None
-            self.flag = None
-        return requests
+            logger.info(
+                "PEAR decode input overlap ticks=%d messages=%d prepared_arrays=%d",
+                self.ticks, self.messages, self.padded,
+            )

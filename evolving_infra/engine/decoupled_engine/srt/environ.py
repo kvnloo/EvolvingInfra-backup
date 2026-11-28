@@ -2684,8 +2684,8 @@ class Envs:
     # Send the image layout and offset for prepared decode imports. Off
     # keeps the full prompt coordinates and duplicate expanded token IDs.
     SGLANG_PEAR_COMPACT_DECODE_INPUT = EnvBool(False)
-    # Prepare the next input tick after launching a symmetric decode batch.
-    # The default receives and prepares it at the next scheduler boundary.
+    # Stage one tokenizer message on the TP leader after a symmetric decode
+    # launch. The collective and all control sources stay at the normal tick.
     SGLANG_PEAR_OVERLAP_DECODE_INPUT = EnvBool(False)
     # Kill-switch for the draft-extend cuda graph. Draft extend then always runs
     # eager. Escape hatch for setups where the capture's memory pool costs more
