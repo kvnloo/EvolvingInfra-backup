@@ -501,7 +501,10 @@ def _check_tp_sampled_rows(rank, rendezvous):
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=4)
     try:
         group = SimpleNamespace(
-            rank_in_group=rank, world_size=4, all_gather_into_tensor=dist.all_gather_into_tensor
+            rank_in_group=rank,
+            world_size=4,
+            all_gather_into_tensor=dist.all_gather_into_tensor,
+            all_to_all_single=dist.all_to_all_single,
         )
         # This CPU test uses the engine's torch nucleus implementation even on
         # machines whose default top-p kernel requires a CUDA tensor.
@@ -512,12 +515,13 @@ def _check_tp_sampled_rows(rank, rendezvous):
             # Packed tree rows need not be adjacent for the same request.
             request_rows = torch.randint(len(seeds), (rows,), generator=generator)
             positions = torch.randint(262144, (rows,), generator=generator)
-            logits = torch.randn(rows, 257, generator=generator).to(torch.bfloat16)
+            logits = torch.randn(rows, 260, generator=generator).to(torch.bfloat16)
+            shard = logits.chunk(4, dim=-1)[rank].contiguous()
             for mixed_k in (False, True):
                 info = SimpleNamespace(
                     temperatures=torch.linspace(0.5, 1.2, len(seeds)).view(-1, 1),
                     top_ps=torch.linspace(0.7, 0.95, len(seeds)),
-                    top_ks=torch.tensor([1, 2, 8, 4, 1, 3, 8]) if mixed_k else torch.full((7,), 257),
+                    top_ks=torch.tensor([1, 2, 8, 4, 1, 3, 8]) if mixed_k else torch.full((7,), 260),
                     need_top_k_sampling=mixed_k,
                     need_top_p_sampling=True,
                 )
@@ -528,6 +532,10 @@ def _check_tp_sampled_rows(rank, rendezvous):
                 replicated = pks.sample_rows(logits, info, **kwargs)
                 partitioned = pks.sample_rows(logits, info, tp_group=group, **kwargs)
                 assert torch.equal(replicated, partitioned), (rank, rows, mixed_k)
+                exchanged = pks.sample_rows(
+                    shard, info, tp_group=group, vocab_sharded=True, **kwargs
+                )
+                assert torch.equal(replicated, exchanged), (rank, rows, mixed_k)
     finally:
         dist.destroy_process_group()
 
@@ -540,6 +548,67 @@ def test_tp_keyed_sampling_preserves_full_and_packed_rows(tmp_path):
     torch.multiprocessing.spawn(
         _check_tp_sampled_rows, args=((tmp_path / "tp-sampler").as_uri(),), nprocs=4
     )
+
+
+def test_verify_vocab_shard_stages_into_the_existing_graph_buffer(monkeypatch):
+    from types import SimpleNamespace
+
+    from decoupled_engine.srt.layers import logits_processor as lp
+
+    monkeypatch.setattr(lp, "get_parallel", lambda: SimpleNamespace(tp_size=4))
+    processor = SimpleNamespace(
+        pear_verify_vocab_min_rows=4,
+        vocab_size=48,
+        final_logit_softcapping=None,
+        do_tensor_parallel_all_gather_dp_attn=False,
+        use_attn_tp_group=False,
+    )
+    head = SimpleNamespace(tp_size=4)
+    logits = torch.arange(72, dtype=torch.bfloat16).reshape(6, 12)
+    buffer = torch.full((6, 48), float("-inf"), dtype=torch.bfloat16)
+    stage = lp.LogitsProcessor._stage_pear_verify_vocab_shard
+    shard = stage(processor, logits, head, buffer)
+    assert shard.data_ptr() == buffer.data_ptr()
+    assert torch.equal(shard, logits)
+    assert torch.isneginf(buffer.view(-1)[logits.numel():]).all()
+    assert torch.equal(shard[:5], logits[:5])  # graph replay trims row padding
+    assert stage(processor, logits[:3], head, buffer[:3]) is None
+    assert stage(processor, logits, head, buffer.float()) is None
+    assert stage(processor, logits, head, None) is None
+    assert stage(processor, logits, SimpleNamespace(tp_size=1), buffer) is None
+    processor.final_logit_softcapping = 4
+    assert stage(processor, logits, head, buffer) is None
+
+
+def test_verify_vocab_fallback_for_requests_that_consume_full_logits():
+    from types import SimpleNamespace
+
+    from decoupled_engine.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
+
+    group = object()
+    worker = SimpleNamespace(
+        _tp_sample_group=group,
+        _tp_sample_min_rows=64,
+        model_runner=SimpleNamespace(model_config=SimpleNamespace(vocab_size=260)),
+    )
+    info = SimpleNamespace(is_all_greedy=False, need_top_k_sampling=False)
+    batch = SimpleNamespace(sampling_info=info, return_logprob=False, has_grammar=False)
+    logits = torch.zeros(64, 65)
+    choose = DFlashWorkerV2._tree_sample_group
+    assert choose(worker, batch, 64, logits, None, True) is group
+    assert choose(worker, batch, 63, logits, None, True) is None
+    assert choose(worker, batch, 64, logits, None, False) is None
+    for owner, attr, value in (
+        (info, "is_all_greedy", True),
+        (batch, "return_logprob", True),
+        (batch, "has_grammar", True),
+        (info, "sampling_mask_batch_indices", [0]),
+        (info, "need_top_k_sampling", True),
+    ):
+        old = getattr(owner, attr, None)
+        setattr(owner, attr, value)
+        assert choose(worker, batch, 64, logits, None, True) is None
+        setattr(owner, attr, old)
 
 
 @pytest.mark.parametrize(

@@ -681,6 +681,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._tp_sample_min_rows = envs.SGLANG_PEAR_TP_SAMPLE_MIN_ROWS.get()
         self._tp_sample_group = None
         self._tp_sample_logged = False
+        self._tp_sample_vocab_logged = False
         self._lattice_dump = LatticeDump.create(self.device)
         self._eager_lattice: Optional[dict] = None
         self._tree_packer: Optional[_pvb.TreePacker] = None
@@ -705,6 +706,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             and self._tp_sync.enabled(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY)
         ):
             self._tp_sample_group = get_dp_tp_group()
+            if envs.SGLANG_PEAR_TP_SAMPLE_VOCAB_ALL_TO_ALL.get():
+                self._target_logits_processor.pear_verify_vocab_min_rows = self._tp_sample_min_rows
         if not 2 <= int(self.block_size) <= 32:
             raise ValueError(
                 "SGLANG_PEAR_TREE needs 2 <= --speculative-num-draft-tokens <= 32, "
@@ -795,6 +798,27 @@ class DFlashWorkerV2(BaseSpecWorker):
                 "SGLANG_PEAR_KEYED_SAMPLER=1."
             )
 
+    def _tree_sample_group(self, batch, live, logits, draft_input, vocab_sharded):
+        sampling_info = batch.sampling_info
+        if (
+            self._tp_sample_group is not None
+            and live >= self._tp_sample_min_rows
+            and logits is not None
+            and not _is_all_greedy(sampling_info)
+            and not batch.return_logprob
+            and not batch.has_grammar
+            and getattr(sampling_info, "sampling_mask_batch_indices", None) is None
+            and (vocab_sharded or logits.shape[-1] == self.model_runner.model_config.vocab_size)
+            # With mixed top-k, preserve the same global topk kernel width (and
+            # tie-breaking) as the unsharded sampler. No top-k needs no width.
+            and (
+                not sampling_info.need_top_k_sampling
+                or getattr(draft_input, "max_top_k", None) is not None
+            )
+        ):
+            return self._tp_sample_group
+        return None
+
     def _tree_predictions(
         self,
         *,
@@ -806,6 +830,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_input,
         bs: int,
         pack=None,
+        sample_group=None,
+        vocab_sharded=False,
     ) -> torch.Tensor:
         """The target's token after every node: argmax for greedy batches, the keyed draw
         for sampled ones; -1 for nodes a batch-wide budget did not verify. TP ranks share
@@ -813,32 +839,18 @@ class DFlashWorkerV2(BaseSpecWorker):
         n = int(self.block_size)
         sampling_info = batch.sampling_info
         live = bs * n if pack is None else min(pack.rows - (pack.bs_graph - bs), bs * n)
-        sample_group = None
-        if (
-            self._tp_sample_group is not None
-            and live >= self._tp_sample_min_rows
-            and target_predict is None
-            and not _is_all_greedy(sampling_info)
-            and not batch.return_logprob
-            and not batch.has_grammar
-            and getattr(sampling_info, "sampling_mask_batch_indices", None) is None
-            and logits.shape[-1] == self.model_runner.model_config.vocab_size
-            # With mixed top-k, preserve the same global topk kernel width (and
-            # tie-breaking) as the unsharded sampler. No top-k needs no width.
-            and (
-                not sampling_info.need_top_k_sampling
-                or getattr(draft_input, "max_top_k", None) is not None
-            )
-        ):
-            sample_group = self._tp_sample_group
-            if not self._tp_sample_logged:
-                if sample_group.rank_in_group == 0:
-                    logger.info(
-                        "PEAR sampling %d full-vocabulary verify rows across %d TP ranks",
-                        live,
-                        sample_group.world_size,
-                    )
-                self._tp_sample_logged = True
+        if sample_group is not None and not self._tp_sample_logged:
+            if sample_group.rank_in_group == 0:
+                logger.info(
+                    "PEAR sampling %d full-vocabulary verify rows across %d TP ranks",
+                    live,
+                    sample_group.world_size,
+                )
+            self._tp_sample_logged = True
+        if vocab_sharded and not self._tp_sample_vocab_logged:
+            if sample_group.rank_in_group == 0:
+                logger.info("PEAR exchanging target vocab shards only for owned verify rows")
+            self._tp_sample_vocab_logged = True
         if pack is not None:
             # Packed rows (a batch-wide budget): the live requests' rows come first.
             p2d = pack.p2d[:live]
@@ -862,6 +874,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     positions=flat_pos[p2d],
                     draft_input=draft_input,
                     tp_group=sample_group,
+                    vocab_sharded=vocab_sharded,
                 )
             pred = torch.full((bs * n,), -1, dtype=torch.int64, device=draws.device)
             pred.index_copy_(0, p2d, draws.to(torch.int64))
@@ -884,6 +897,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 positions=prefix_lens.view(bs, 1).to(torch.int64) + depth,
                 draft_input=draft_input,
                 tp_group=sample_group,
+                vocab_sharded=vocab_sharded,
             )
         pred = pred.to(torch.int64).contiguous()
         if sample_group is None:
@@ -3271,18 +3285,32 @@ class DFlashWorkerV2(BaseSpecWorker):
         can_run_cuda_graph = target_out.can_run_cuda_graph
         target_predict = None
         target_lp = self._target_logits_processor
-        if target_lp is not None and target_lp.is_deferred_shard(
-            logits_output.next_token_logits
-        ):
-            if self._can_skip_verify_logits(batch, sampling_info):
-                target_predict = target_lp.deferred_argmax(
-                    logits_output.next_token_logits
-                )
+        sample_group = None
+        vocab_sharded = False
+        if target_lp is not None and target_lp.is_deferred_shard(logits_output.next_token_logits):
+            if target_lp.pear_verify_vocab_min_rows and not target_lp.final_logit_softcapping:
+                vocab_sharded = True
+            elif self._can_skip_verify_logits(batch, sampling_info):
+                target_predict = target_lp.deferred_argmax(logits_output.next_token_logits)
                 logits_output.next_token_logits = None
             else:
                 logits_output.next_token_logits = target_lp.finish_deferred_gather(
                     logits_output.next_token_logits
                 )
+        if self._tp_sample_group is not None and tree_step is not None and target_predict is None:
+            live = bs * block_size
+            if tree_pack is not None:
+                live = min(live, tree_pack.rows - (tree_pack.bs_graph - bs))
+            sample_group = self._tree_sample_group(
+                batch, live, logits_output.next_token_logits, draft_input, vocab_sharded
+            )
+        if vocab_sharded and sample_group is None:
+            # Greedy, logprobs, sampling masks and small live batches still see
+            # the exact full BF16 logits a replicated verify would have produced.
+            logits_output.next_token_logits = target_lp.gather_pear_verify_logits(
+                logits_output.next_token_logits
+            )
+            vocab_sharded = False
         verify_logits = logits_output.next_token_logits
         if (
             verify_logits is not None
@@ -3332,7 +3360,13 @@ class DFlashWorkerV2(BaseSpecWorker):
                 draft_input=draft_input,
                 bs=bs,
                 pack=tree_pack,
+                sample_group=sample_group,
+                vocab_sharded=vocab_sharded,
             )
+            if vocab_sharded:
+                # This batch requested token IDs only. Do not expose a partial
+                # vocabulary through LogitsProcessorOutput to downstream code.
+                logits_output.next_token_logits = None
             tree_acc = self._tree_accept_buffers(bs)
             _ptree.tree_accept(
                 tokens=(

@@ -324,6 +324,7 @@ def sample_nodes(
     draft_input=None,
     chunk_rows: int = SAMPLE_CHUNK_ROWS,
     tp_group=None,
+    vocab_sharded: bool = False,
 ) -> torch.Tensor:
     """The per-node draws of one verify pass: [bs, N] int64. ``positions`` [bs, N] = prefix
     length + node depth. Greedy rows (top_k <= 1) take the argmax of their logits."""
@@ -337,6 +338,7 @@ def sample_nodes(
         draft_input=draft_input,
         chunk_rows=chunk_rows,
         tp_group=tp_group,
+        vocab_sharded=vocab_sharded,
     ).view(bs, n_nodes)
 
 
@@ -350,6 +352,7 @@ def sample_rows(
     draft_input=None,
     chunk_rows: int = SAMPLE_CHUNK_ROWS,
     tp_group=None,
+    vocab_sharded: bool = False,
 ) -> torch.Tensor:
     """The draws of verify rows: row r belongs to request ``req_of_row[r]`` and sits at
     ``positions[r]``. Each row's target distribution uses its request's temperature, top-k and
@@ -362,9 +365,26 @@ def sample_rows(
         rows_per_rank = (total_rows + tp_group.world_size - 1) // tp_group.world_size
         start = tp_group.rank_in_group * rows_per_rank
         owned = slice(start, start + rows_per_rank)
-        logits = logits[owned]
         req_of_row = req_of_row[owned]
         positions = positions.reshape(-1)[owned]
+        if vocab_sharded:
+            # Sender layout [destination, row, local vocab]. The receive buffer
+            # has [source, row, local vocab]; reassemble all vocab IDs of a row.
+            padded_rows = rows_per_rank * tp_group.world_size
+            if total_rows < padded_rows:
+                logits = torch.nn.functional.pad(logits, (0, 0, 0, padded_rows - total_rows))
+            send = logits.contiguous()
+            received = torch.empty_like(send)
+            tp_group.all_to_all_single(received.view(-1), send.view(-1))
+            logits = (
+                received.view(tp_group.world_size, rows_per_rank, send.shape[1])
+                .transpose(0, 1)
+                .reshape(rows_per_rank, tp_group.world_size * send.shape[1])
+            )[:req_of_row.numel()]
+        else:
+            logits = logits[owned]
+    elif vocab_sharded:
+        raise ValueError("TP vocab shards require a sampling group")
     rows = logits.shape[0]
     r = req_of_row.to(torch.int64)
     temperatures = sampling_info.temperatures.view(-1, 1)[r]

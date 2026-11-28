@@ -2720,6 +2720,9 @@ class Envs:
     # Minimum live tree-verify rows to split position-keyed target sampling across
     # the TP group. Zero keeps every rank sampling all rows.
     SGLANG_PEAR_TP_SAMPLE_MIN_ROWS = EnvInt(0)
+    # Exchange full-vocabulary rows only with their sampling rank in eligible
+    # BF16 target-verify graphs. Off keeps the replicated target logits.
+    SGLANG_PEAR_TP_SAMPLE_VOCAB_ALL_TO_ALL = EnvBool(False)
     # Verify rows of one tree verify by batch size, "bs:rows;..." (rows "xK" = K per
     # request; a batch takes the first entry with bs >= its size, the last one above).
     # Nodes are kept by path score across the batch, every request keeps its root.

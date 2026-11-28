@@ -492,6 +492,7 @@ class LogitsProcessor(nn.Module):
         # Set before graph capture by a speculative worker that finishes the TP
         # gather itself (see finish_deferred_gather / deferred_argmax).
         self.defer_verify_gather = False
+        self.pear_verify_vocab_min_rows = 0
         self.final_logit_softcapping = getattr(
             self.config, "final_logit_softcapping", None
         )
@@ -1010,6 +1011,18 @@ class LogitsProcessor(nn.Module):
         if self.logit_scale is not None:
             logits.mul_(self.logit_scale)
 
+        if (
+            self.pear_verify_vocab_min_rows
+            and use_logits_buffer
+            and logits.is_cuda
+            and logits_metadata.forward_mode.is_target_verify()
+        ):
+            shard = self._stage_pear_verify_vocab_shard(
+                logits, lm_head, logits_metadata.next_token_logits_buffer
+            )
+            if shard is not None:
+                return shard
+
         if self._can_gather_softcap_fused(
             logits, local_hidden_states, lm_head, logits_metadata
         ):
@@ -1101,6 +1114,34 @@ class LogitsProcessor(nn.Module):
     def finish_deferred_gather(self, logits: torch.Tensor) -> torch.Tensor:
         """Full softcapped logits from a target-verify vocab shard."""
         return self._gather_softcap_fused(logits, None, use_buffer=False)
+
+    def _stage_pear_verify_vocab_shard(self, logits, lm_head, output):
+        """Use the captured BF16 output allocation for equal contiguous vocab shards."""
+        tp_size = get_parallel().tp_size
+        base_lm_head = getattr(lm_head, "base_layer", lm_head)
+        if (
+            output is None
+            or output.dtype != torch.bfloat16
+            or logits.dtype != output.dtype
+            or logits.shape[0] < self.pear_verify_vocab_min_rows
+            or logits.shape[-1] * tp_size != self.vocab_size
+            or output.shape != (logits.shape[0], self.vocab_size)
+            or not output.is_contiguous()
+            or self.use_attn_tp_group
+            or self.do_tensor_parallel_all_gather_dp_attn
+            or self.final_logit_softcapping
+            or getattr(base_lm_head, "tp_size", None) != tp_size
+        ):
+            return None
+        # All graph sizes share this allocation. The replay tail slices its first
+        # dimension to the unpadded token count, just like a full-vocab output.
+        shard = output.view(-1)[: logits.numel()].view_as(logits)
+        shard.copy_(logits)
+        return shard
+
+    def gather_pear_verify_logits(self, shard: torch.Tensor) -> torch.Tensor:
+        """Restore ordinary full-vocabulary BF16 logits for a non-sharded consumer."""
+        return self._logits_gatherer(shard)
 
     def deferred_argmax(self, logits: torch.Tensor) -> torch.Tensor:
         """``argmax`` of the full softcapped logits from a target-verify vocab
