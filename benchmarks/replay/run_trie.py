@@ -198,6 +198,10 @@ def main() -> int:
 
     client, writer = trie.client.Client, trie.client_lifecycle.ClientLifecycleWriter
     config = prepared_replay.Config(**settings)
+    if os.environ.get("PEAR_CLIENT_SEND_TRACE") == "1":
+        prepared_replay.client_send_log = output.with_name(
+            f"evo-sent-{record['process']}.jsonl"
+        ).open("a", buffering=1)
     prepared_replay.install(client, config)
     if os.environ.get("PEAR_CAPTURE_REQUESTS") == "1":
         import pear_request_archive

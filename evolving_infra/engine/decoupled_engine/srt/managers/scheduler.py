@@ -3562,6 +3562,14 @@ class Scheduler(
                 )
                 == "window",
             )
+            if os.environ.get("PEAR_PREFILL_QUEUE_TRACE") == "1":
+                from decoupled_engine.srt.managers.scheduler_components.prefill_queue_probe import (
+                    PrefillQueueProbe,
+                )
+
+                self.sched_tracer.prefill_queue_probe = PrefillQueueProbe(
+                    self.server_args.sched_trace_dir, self
+                )
             if envs.SGLANG_DSA_HOST_DEDUP_LOAD_TIMING.get():
                 # M0 logging only: load-back ops in flight at each launch.
                 from decoupled_engine.srt.managers.cache_controller import (

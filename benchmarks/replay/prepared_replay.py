@@ -27,6 +27,7 @@ from evolving_infra.router.client.scheduler import Scheduler
 
 
 LOG = logging.getLogger(__name__)
+client_send_log = None
 
 
 class ReplayCleanupTimeout(RuntimeError):
@@ -320,11 +321,26 @@ class ReplayAdapter:
             asyncio.get_running_loop().call_soon(request_timing.observe_event_loop_turn, scheduled)
         prepare_url = endpoint_url(self.config.tokenizer_url) + "/prepare"
         try:
-            async with self.backend._client().post(prepare_url, json=body,
+            session = self.backend._client()
+            if client_send_log is not None:
+                # This is the same payload class and serializer that aiohttp uses for json=.
+                # Construct it once, before stamping dispatch of the first real HTTP request.
+                payload = aiohttp.payload.JsonPayload(body)
+                body_kwargs = {"data": payload}
+                send = {"event": "send", "rid": rid, "ts_ns": time.time_ns(),
+                        "mono_ns": time.monotonic_ns()}
+                client_send_log.write(json.dumps(send, separators=(",", ":")) + "\n")
+            else:
+                body_kwargs = {"json": body}
+            async with session.post(prepare_url, **body_kwargs,
                                                    allow_redirects=False) as response:
                 if response.status != 200:
                     raise PreparedHTTPError("T preparation", response.status)
                 prepared = await response.json()
+                if client_send_log is not None:
+                    complete = {"event": "prepare_complete", "rid": rid,
+                                "ts_ns": time.time_ns(), "mono_ns": time.monotonic_ns()}
+                    client_send_log.write(json.dumps(complete, separators=(",", ":")) + "\n")
         except (PreparedHTTPError, aiohttp.ClientError, TimeoutError) as exc:
             raise _openai_error(exc, prepare_url) from exc
         raw = self.scheduler.stream_prepared(self.config.tokenizer_url, prepared)

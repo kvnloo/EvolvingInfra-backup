@@ -14,6 +14,7 @@ from decoupled_engine.kernels.ops.memory.common import (
 )
 from decoupled_engine.kernels.ops.memory.common import get_last_loc_kernel as get_last_loc_kernel
 from decoupled_engine.srt.environ import envs
+from decoupled_engine.srt.managers.scheduler_components import prefill_queue_probe
 from decoupled_engine.srt.managers.scheduler_components.phase_timers import timed_phase
 from decoupled_engine.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from decoupled_engine.srt.mem_cache.base_prefix_cache import (
@@ -309,6 +310,10 @@ def match_kv_cache(
     )
     max_len = req._compute_max_prefix_len(len(token_ids))
     req.num_matched_prefix_tokens = min(req.prefix_len + req.host_hit_length, max_len)
+    if prefill_queue_probe.record_matches and active_components is None:
+        prefill_queue_probe.remember_match(
+            req, req.prefix_len, req.host_hit_length, req.num_matched_prefix_tokens
+        )
     req.swa_branching_seqlen = match_result.swa_branching_seqlen
     # A probe match keeps what it did not report; a new round resets both.
     if match_result.mamba_branching_seqlen is not None:

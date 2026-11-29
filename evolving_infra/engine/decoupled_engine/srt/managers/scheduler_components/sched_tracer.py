@@ -165,6 +165,7 @@ class SchedTracer:
         self, *, trace_dir: str, dp_rank: int, pp_rank: int, dsv4_window: bool = False
     ) -> None:
         self._dsv4_window = dsv4_window
+        self.prefill_queue_probe = None
         self.retained_rid_prefix = envs.SGLANG_SCHED_TRACE_RETAINED_RID_PREFIX.get()
         os.makedirs(trace_dir, exist_ok=True)
         suffix = f"dp{dp_rank}_pp{pp_rank}.pid{os.getpid()}"
@@ -216,6 +217,8 @@ class SchedTracer:
         return self._gpu_intervals.get(forward_iter)
 
     def on_run_batch(self, batch: ScheduleBatch, stream=None) -> None:
+        if self.prefill_queue_probe is not None:
+            self.prefill_queue_probe.on_launch(batch)
         self._sync_timing_window()
         # Called from Scheduler.run_batch right after forward_iter is set, so
         # a request finishing on its last prefill pass still records that pass
