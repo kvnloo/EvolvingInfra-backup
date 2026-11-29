@@ -55,6 +55,7 @@ from decoupled_engine.srt.disaggregation.symmetric.export_table import (
 from decoupled_engine.srt.environ import envs
 from decoupled_engine.srt.managers.scheduler_components.phase_timers import phase, timed_phase
 from decoupled_engine.srt.mem_cache.cpu_page_book import cat_tagged, copy_tag, slice_tagged
+from decoupled_engine.srt.observability import peer_transfer_timing as peer_timing
 
 if TYPE_CHECKING:
     from decoupled_engine.srt.disaggregation.utils import (
@@ -261,11 +262,13 @@ class ImportEntry(msgspec.Struct, kw_only=True):
     # and the reader's last iteration when it applied it.
     late_d_admitted_at: float = 0.0
     late_d_admit_iter: str = ""
+    timing_polls: Any = None
 
 
 class ImportQueue:
     """Reader side of the Import lifecycle for one scheduler rank."""
 
+    _record_admission_polls = False
     # Late D (enable_late_d): None while off, also on a bare instance.
     late_d: Any = None
     late_port: Any = None
@@ -302,6 +305,9 @@ class ImportQueue:
         budget_fraction: Optional[float] = None,
     ) -> None:
         self.reader_plane = reader_plane
+        self._record_admission_polls = peer_timing.ENABLED and getattr(
+            getattr(reader_plane, "_registration", None), "tp_rank", None
+        ) == 0
         # Admission liveness (cross-worker import wedge), both off by default:
         # an import preallocates its whole prompt and then waits for the peer's
         # P-leg, so two workers whose pools fill up with such imports can run
@@ -1910,6 +1916,7 @@ class ImportQueue:
         # pages may be freed; PENDING otherwise.
         stopped: List[int] = []
         reasons: Dict[int, str] = {}
+        poll_us = time.time_ns() // 1000 if self._record_admission_polls else 0
         with phase("sym.import.poll"):
             for transfer_id in active_ids:
                 entry = self.active[transfer_id]
@@ -1952,6 +1959,17 @@ class ImportQueue:
             state = agreed[i]
             entry = self.active[transfer_id]
             req = entry.req
+            if poll_us:
+                open_slot = max_ready is None or len(committed) < max_ready
+                if open_slot and state == _consensus.PENDING:
+                    if entry.timing_polls is None:
+                        entry.timing_polls = peer_timing.AdmissionPolls(req.rid, transfer_id)
+                    entry.timing_polls.observe(poll_us)
+                elif entry.timing_polls is not None:
+                    entry.timing_polls.flush()
+                if open_slot and state == _consensus.READY:
+                    peer_timing.emit("handoff_ready_poll", rid=req.rid, room=transfer_id,
+                                     poll_us=poll_us, host_loaded=entry.host_loaded_tokens)
             if state == _consensus.READY:
                 if max_ready is not None and len(committed) >= max_ready:
                     continue

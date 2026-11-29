@@ -148,6 +148,7 @@ from decoupled_engine.srt.observability.metrics_collector import (
     DPCooperationInfo,
     SchedulerMetricsCollector,
 )
+from decoupled_engine.srt.observability import peer_transfer_timing as peer_timing
 from decoupled_engine.srt.observability.req_time_stats import (
     APIServerReqTimeStats,
     DPControllerReqTimeStats,
@@ -1498,6 +1499,8 @@ class Req(ReqDllmMixin):
         else:
             self.time_stats = SchedulerReqTimeStats(disagg_mode=disagg_mode)
         self.time_stats.set_metrics_collector(metrics_collector)
+        if peer_timing.ENABLED:
+            self.time_stats._peer_timing_rid = rid
         self.time_stats.set_scheduler_recv_time()
         self.has_log_time_stats: bool = False
         # Scheduler JSONL trace (--sched-trace-dir): forward_iter of each

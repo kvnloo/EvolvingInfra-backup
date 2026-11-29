@@ -89,6 +89,7 @@ from decoupled_engine.srt.mem_cache.peer_kv_demote import (
 )
 from decoupled_engine.srt.mem_cache.peer_kv_namespace import peer_page_keys
 from decoupled_engine.srt.mem_cache.peer_kv_servicer import SWA_RANGE_CAPABILITY
+from decoupled_engine.srt.observability import peer_transfer_timing as peer_timing
 from decoupled_engine.srt.mem_cache.pool_host.common import host_buffer_registration_ranges
 
 logger = logging.getLogger(__name__)
@@ -342,9 +343,11 @@ class _ReaderTransferEngine:
         lengths: List[int],
     ) -> bool:
         try:
-            ret = self._te.engine.batch_transfer_sync_read(
-                session_id, local_ptrs, remote_ptrs, lengths
-            )
+            read = self._te.engine.batch_transfer_sync_read
+            if peer_timing.ENABLED:
+                ret = peer_timing.timed_binding(read, session_id, local_ptrs, remote_ptrs, lengths)
+            else:
+                ret = read(session_id, local_ptrs, remote_ptrs, lengths)
         except Exception:
             logger.warning("peer_kv: TE batch read raised", exc_info=True)
             return False
@@ -1706,12 +1709,24 @@ class PeerKVBackend(HiCacheStorage):
                 pool_name,
             )
             return False
-        ok = self._ensure_te().batch_read(
+        reader = self._ensure_te()
+        measure = peer_timing.ENABLED and getattr(self, "_trace_file", None) is not None
+        if measure:
+            peer_timing.clear_binding()
+            start = time.time_ns()
+        ok = reader.batch_read(
             session_id=lease.te_endpoint,
             local_ptrs=local_ptrs,
             remote_ptrs=remote_ptrs,
             lengths=lengths,
         )
+        if measure:
+            end = time.time_ns()
+            self._trace(event="physical_read", req_id=lease.req_id, lease_id=lease.lease_id,
+                        pool=pool_name, tp=self._rank, owner=lease.servicer_addr,
+                        start_ns=start, end_ns=end, binding_ns=peer_timing.last_binding(),
+                        bytes=sum(lengths), ok=ok,
+                        **self._lease_trace_context(lease))
         if ok and lease.sums:
             ok = self._verify_checksums(
                 lease, pool_name, page_idxs, pages, local_ptrs, local_sizes

@@ -50,6 +50,7 @@ from decoupled_engine.srt.disaggregation.pull.api import (
 from decoupled_engine.srt.disaggregation.pull.protocol import AttemptGate, Registration
 from decoupled_engine.srt.environ import envs
 from decoupled_engine.srt.managers.scheduler_components.phase_timers import phase
+from decoupled_engine.srt.observability import peer_transfer_timing as peer_timing
 
 logger = logging.getLogger(__name__)
 
@@ -205,6 +206,8 @@ class _Import:
             "state": None,
             "reason": None,
         }
+        if peer_timing.ENABLED:
+            self.timeline["read_calls"] = []
 
 
 _SNAPSHOT_KEEP = 256
@@ -558,6 +561,12 @@ class ReaderPlane:
                 timeline["first_read_start_at"],
                 timeline["final_recv_at"],
             )
+        if peer_timing.ENABLED:
+            peer_timing.emit("handoff_end", rid=imp.req_id, room=imp.mark.transfer_id,
+                             tp=self._registration.tp_rank, owner=imp.mark.owner_addr,
+                             state=state.name, begin=timeline["begin_at"],
+                             final=timeline["final_recv_at"], ready=timeline["ready_at"],
+                             chunks=timeline["reads"], calls=timeline["read_calls"])
         return True
 
     def _request_terminal(
@@ -751,7 +760,7 @@ class ReaderPlane:
         )
         self._pool.submit(self._read_chunk, imp, chunk, local_pages, owner_reg)
 
-    def _read(self, imp: _Import, session: str, plan) -> int:
+    def _read(self, imp: _Import, session: str, plan, chunk_seq: int = 0) -> int:
         """One READ of ``plan`` (local pointers, remote pointers, lengths) with its
         retries, which stop once the import's end was requested. Tests only: the fault
         injected into it instead (SGLANG_TEST_PULL_READ_*_RATE). An injected failure
@@ -782,9 +791,29 @@ class ReaderPlane:
             with imp.lock:
                 return imp.pending_terminal is not None
 
-        return _read_with_retries(
-            lambda: self._engine.batch_read(session, *plan), cancelled=cancelled
-        )
+        read = lambda: self._engine.batch_read(session, *plan)
+        if not peer_timing.ENABLED:
+            return _read_with_retries(read, cancelled=cancelled)
+
+        size = int(sum(plan[2]))
+
+        def timed_read():
+            # Each retry has a separate span. Retry backoff, descriptor
+            # construction and validation are outside the native call span.
+            peer_timing.clear_binding()
+            start = time.time_ns()
+            rc = None
+            try:
+                rc = read()
+                return rc
+            finally:
+                end = time.time_ns()
+                with imp.lock:
+                    imp.timeline["read_calls"].append(
+                        [chunk_seq, size, start, end, rc, peer_timing.last_binding()]
+                    )
+
+        return _read_with_retries(timed_read, cancelled=cancelled)
 
     def _read_chunk(
         self,
@@ -819,7 +848,7 @@ class ReaderPlane:
             # touches (M4 load quarantine: clean pages only, alloc_import).
             # xfer.read_call: the binding's list conversion, submit and wait.
             with phase("xfer.read_call"):
-                rc = self._read(imp, owner_reg.session_id, plan) if plan[2] else 0
+                rc = self._read(imp, owner_reg.session_id, plan, chunk.chunk_seq) if plan[2] else 0
         except ReadNotQuiescentError as e:
             self._quarantine(imp, str(e), getattr(e, "fence", None))
             return
@@ -948,7 +977,7 @@ class ReaderPlane:
                     local=self._registration,
                     remote=owner_reg,
                 )
-                rc = self._read(imp, owner_reg.session_id, plan) if plan[2] else 0
+                rc = self._read(imp, owner_reg.session_id, plan, -1) if plan[2] else 0
         except ReadNotQuiescentError as e:
             self._quarantine(imp, str(e), getattr(e, "fence", None))
             return

@@ -8,6 +8,7 @@ import threading
 from typing import TYPE_CHECKING, Dict, List, Optional, Union
 
 from decoupled_engine.srt.environ import envs
+from decoupled_engine.srt.observability import peer_transfer_timing as peer_timing
 from decoupled_engine.srt.runtime_context import (
     get_disagg,
     get_exec,
@@ -409,9 +410,11 @@ class MooncakeTransferEngine:
         """Synchronously READ remote ``peer_buffer_addresses`` into local
         ``buffers`` in one batch. Returns 0 on success, negative on failure."""
         try:
-            ret = self.engine.batch_transfer_sync_read(
-                session_id, buffers, peer_buffer_addresses, lengths
-            )
+            read = self.engine.batch_transfer_sync_read
+            if peer_timing.ENABLED:
+                ret = peer_timing.timed_binding(read, session_id, buffers, peer_buffer_addresses, lengths)
+            else:
+                ret = read(session_id, buffers, peer_buffer_addresses, lengths)
         except Exception:
             ret = -1
             if not hasattr(self.engine, "batch_transfer_sync_read"):

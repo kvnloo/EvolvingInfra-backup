@@ -26,6 +26,7 @@ from typing_extensions import Self
 
 from decoupled_engine.srt.disaggregation.utils import DisaggregationMode
 from decoupled_engine.srt.model_executor.forward_batch_info import ForwardMode
+from decoupled_engine.srt.observability import peer_transfer_timing as peer_timing
 from decoupled_engine.srt.observability.metrics_collector import (
     EncoderMetricsCollector,
     SchedulerMetricsCollector,
@@ -778,6 +779,20 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
         """Accumulate first blocked poll to the subsequent ready poll, per episode."""
         if self._storage_prefetch_wait is not None:
             self.storage_prefetch_wait_s += self._storage_prefetch_wait.observe(ready)
+        if peer_timing.ENABLED and getattr(self, "_peer_timing_rid", None):
+            wait = getattr(self, "_peer_timing_wait", None)
+            if not ready:
+                stamp = time.time_ns()
+                if wait is None:
+                    self._peer_timing_wait = [stamp, stamp, 1]
+                else:
+                    wait[1] = stamp
+                    wait[2] += 1
+            elif wait is not None:
+                peer_timing.emit("prefix_ready_poll", rid=self._peer_timing_rid,
+                                 first_ns=wait[0], last_ns=wait[1],
+                                 ready_ns=time.time_ns(), pending_polls=wait[2])
+                self._peer_timing_wait = None
 
     def observe_storage_staging_ready(self, ready: bool):
         if self._storage_staging_wait is not None:
