@@ -5,6 +5,7 @@ import hashlib
 import math
 import os
 import re
+import threading
 import time
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -180,18 +181,122 @@ def qwen_processor_settings(image_processor) -> dict:
     }
 
 
+def _image_cache_path(sha256: str) -> Optional[str]:
+    root = envs.SGLANG_PEAR_IMAGE_CACHE_DIR.get()
+    return os.path.join(root, sha256) if root else None
+
+
+def _read_cached_image(sha256: str) -> Optional[bytes]:
+    """The original image file kept on this host (SGLANG_PEAR_IMAGE_CACHE_DIR), if intact."""
+    path = _image_cache_path(sha256)
+    if path is None:
+        return None
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+        if hashlib.sha256(raw).hexdigest() != sha256:
+            os.remove(path)  # damaged: the fetched file replaces it
+            return None
+        os.utime(path)  # recency for the size bound
+    except OSError:
+        return None
+    return raw
+
+
+_image_cache_writes = 0
+
+
+def _store_cached_image(sha256: str, raw: bytes) -> None:
+    """Keep an original image file on this host for later recoveries.
+
+    The write goes to a temporary name and is renamed into place, so a reader
+    sees the whole file or none. Every 64 writes of this process, the least
+    recently used files beyond SGLANG_PEAR_IMAGE_CACHE_MB are removed. A failed
+    write only leaves the image to be fetched from the frontend.
+    """
+    global _image_cache_writes
+    path = _image_cache_path(sha256)
+    if path is None or os.path.exists(path):
+        return
+    root = os.path.dirname(path)
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        os.makedirs(root, exist_ok=True)
+        with open(tmp, "wb") as f:
+            f.write(raw)
+        os.replace(tmp, path)
+    except OSError as e:
+        logger.warning("Could not keep image %s in %s: %s", sha256, root, e)
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return
+    _image_cache_writes += 1
+    if _image_cache_writes % 64 == 0:
+        _bound_image_cache(root, envs.SGLANG_PEAR_IMAGE_CACHE_MB.get() * 2**20)
+
+
+def _bound_image_cache(root: str, limit: int) -> None:
+    files, total = [], 0
+    with os.scandir(root) as entries:
+        for entry in entries:
+            if entry.name.endswith(".tmp"):
+                continue
+            try:
+                stat = entry.stat()
+            except OSError:
+                continue
+            files.append((stat.st_mtime, stat.st_size, entry.path))
+            total += stat.st_size
+    if total <= limit:
+        return
+    for _, size, path in sorted(files):
+        if total <= 0.9 * limit:
+            break
+        try:
+            os.remove(path)
+            total -= size
+        except OSError:
+            pass
+
+
+_image_session = None
+
+
 def _fetch_prepared_image(source: dict, image_index: int, sha256: str) -> bytes:
-    """One original image file of a prepared request, from its owner, checked by sha256."""
+    """One original image file of a prepared request, checked by sha256.
+
+    Read from this host's kept files when present; otherwise fetched from its
+    owner (the frontend's /image) over a kept-alive connection and kept.
+    """
+    raw = _read_cached_image(sha256)
+    if raw is not None:
+        return raw
+    global _image_session
     import requests
 
+    if _image_session is None:
+        _image_session = requests.Session()
     body = {key: value for key, value in source.items() if key != "endpoint"}
     body["image_index"] = image_index
-    response = requests.post(source["endpoint"], json=body, timeout=60)
+    try:
+        response = _image_session.post(source["endpoint"], json=body, timeout=60)
+    except requests.ConnectionError:
+        # The frontend closes a kept-alive connection after 5 idle seconds.
+        response = _image_session.post(source["endpoint"], json=body, timeout=60)
     response.raise_for_status()
     raw = response.content
     if hashlib.sha256(raw).hexdigest() != sha256:
         raise ValueError("Recovered image differs from its prepared identity")
+    _store_cached_image(sha256, raw)
     return raw
+
+
+# model_specific_data key of an image a prefill leg's partial upload omitted
+# (prepared_image_indices): metadata-only until the scheduler finds its tokens
+# outside the reused prefix (Scheduler._sym_recover_deferred_images).
+PREPARED_IMAGE_DEFERRED_KEY = "prepared_image_deferred"
 
 
 def _fetch_prepared_images(source: dict, layout: dict) -> list:
@@ -1368,19 +1473,39 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 self._vision_config, t, h, w
             )
 
-    async def _prepared_image_artifacts(self, image_data, request_obj, layout):
+    def _keep_uploaded_images(self, image_data, hashes) -> None:
+        """Keep the original file of each uploaded image on this host (I/O thread).
+
+        The frontend uploads an image to this worker once (p_image_dedup); a later
+        recovery of that image reads this file instead of fetching it again.
+        """
+        for source, want in zip(image_data, hashes):
+            try:
+                snapshot = self.snapshot_media_source(source, Modality.IMAGE)
+            except Exception:
+                continue
+            if snapshot.source == "bytes" and snapshot.content_digest == want:
+                _store_cached_image(want.split(":", 1)[1], snapshot.data)
+
+    async def _prepared_image_artifacts(self, image_data, request_obj, layout, indices=None):
         """Preprocess uploaded images as the native path does (with its artifact cache).
 
         Each file must have the sha256 of its layout entry: the layout identities are
         the content hashes, so the artifact cache checks them against the bytes it
         reads (and with --trust-mm-content-hashes, reuses cached images unread).
         """
-        hashes = ["sha256:" + info["sha256"] for info in layout["images"]]
+        selected = range(len(layout["images"])) if indices is None else indices
+        hashes = ["sha256:" + layout["images"][i]["sha256"] for i in selected]
         if len(image_data) != len(hashes):
             raise ValueError("Uploaded images and their prepared layout differ in count")
-        given = getattr(request_obj, "mm_content_hashes", None) or [None] * len(hashes)
+        given = getattr(request_obj, "mm_content_hashes", None)
+        if given is not None and indices is not None and len(given) == len(layout["images"]):
+            given = [given[i] for i in indices]
+        given = given or [None] * len(hashes)
         if any(h is not None and h != want for h, want in zip(given, hashes)):
             raise ValueError("mm_content_hashes differ from the prepared image identities")
+        if envs.SGLANG_PEAR_IMAGE_CACHE_DIR.get():
+            self.io_executor.submit(self._keep_uploaded_images, list(image_data), hashes)
         if self.mm_preprocess_cache.enabled:
             return await self.prepare_media_artifacts(image_data, content_hashes=hashes)
         entries = []
@@ -1429,25 +1554,42 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         expanded, cached, metadata = expand_image_layout(input_text, layout, config)
         source = getattr(request_obj, "prepared_image_source", None)
         uploaded = list(image_data or [])
-        if not uploaded and source is None:
-            raise ValueError(
-                "Metadata-only Qwen3.5 images require an original image owner"
-            )
-        if not uploaded and getattr(request_obj, "kv_import", None) is None:
-            # Only a symmetric KV import can go without pixels.
-            uploaded = await asyncio.to_thread(_fetch_prepared_images, source, layout)
+        indices = getattr(request_obj, "prepared_image_indices", None)
+        if indices is not None:
+            # A prefill leg's partial upload (frontend p_image_dedup): the omitted
+            # images stay metadata-only and deferred; the scheduler fetches one from
+            # its owner only if its tokens fall outside the reused prefix.
+            if source is None:
+                raise ValueError("A partial image upload requires an original image owner")
+            if (
+                len(indices) != len(uploaded)
+                or len(set(indices)) != len(indices)
+                or any(type(i) is not int or not 0 <= i < len(metadata) for i in indices)
+            ):
+                raise ValueError("prepared_image_indices do not match the uploaded images")
+        else:
+            if not uploaded and source is None:
+                raise ValueError(
+                    "Metadata-only Qwen3.5 images require an original image owner"
+                )
+            if not uploaded and getattr(request_obj, "kv_import", None) is None:
+                # Only a symmetric KV import can go without pixels.
+                uploaded = await asyncio.to_thread(_fetch_prepared_images, source, layout)
+            if uploaded and len(uploaded) != len(metadata):
+                raise ValueError("Uploaded images and their prepared layout differ in count")
         features = [None] * len(metadata)
         if uploaded:
             # The files' sha256 (checked with the artifacts) and the processor's grid
             # of each (checked here) are what the layout's ids and positions rest on.
             artifacts = await self._prepared_image_artifacts(
-                uploaded, request_obj, layout
+                uploaded, request_obj, layout, indices
             )
-            for i, (artifact, data) in enumerate(zip(artifacts, metadata, strict=True)):
+            slots = range(len(metadata)) if indices is None else indices
+            for i, artifact in zip(slots, artifacts, strict=True):
                 grid = self._as_grid_batch(
                     artifact.model_specific_data.get("image_grid_thw")
                 )
-                if grid is None or grid.tolist() != [data["image_grid_thw"]]:
+                if grid is None or grid.tolist() != [metadata[i]["image_grid_thw"]]:
                     raise ValueError(
                         "Qwen3.5 processor patch grid differs from the prepared layout"
                     )
@@ -1463,6 +1605,8 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             }
             if source is not None:
                 specific["prepared_image_source"] = {**source, "image_index": i}
+            if indices is not None and features[i] is None:
+                specific[PREPARED_IMAGE_DEFERRED_KEY] = True
             if i == 0:
                 specific.update(
                     raw_input_ids=list(input_text), prepared_image_layout=layout
@@ -1483,6 +1627,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             )
         compact = (
             not uploaded
+            and indices is None
             and envs.SGLANG_PEAR_COMPACT_DECODE_INPUT.get()
             and getattr(request_obj, "session_params", None) is None
         )

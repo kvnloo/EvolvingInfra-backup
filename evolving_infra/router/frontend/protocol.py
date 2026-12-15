@@ -30,6 +30,10 @@ class NodeConfig(BaseModel):
     # None retains the text-only contract. No per-request preprocessing overrides.
     image_config: dict | None = None
     public_url: str | None = None  # Worker-reachable address for failed-import image recovery.
+    # Prefill legs carry only the images this node has not yet sent to that worker; the others
+    # travel as layout metadata, and the worker fetches one from public_url only if it must
+    # recompute its tokens (prepared_image_indices).
+    p_image_dedup: bool = False
     callback_targets: list[str] = Field(default_factory=list)
     callback_timeout_seconds: Positive = 2
     callback_outbox_max_plans: Positive = 1024

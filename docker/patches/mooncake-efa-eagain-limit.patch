@@ -1,0 +1,111 @@
+diff --git a/mooncake-transfer-engine/include/error.h b/mooncake-transfer-engine/include/error.h
+index af1e501..9778502 100644
+--- a/mooncake-transfer-engine/include/error.h
++++ b/mooncake-transfer-engine/include/error.h
+@@ -30,6 +30,7 @@
+ #define ERR_METADATA (-200)
+ #define ERR_ENDPOINT (-201)
+ #define ERR_CONTEXT (-202)
++#define ERR_PEER_STALLED (-203)
+ 
+ #define ERR_NUMA (-300)
+ #define ERR_CLOCK (-301)
+diff --git a/mooncake-transfer-engine/include/transport/efa_transport/efa_context.h b/mooncake-transfer-engine/include/transport/efa_transport/efa_context.h
+index 1a606c8..fad08ad 100644
+--- a/mooncake-transfer-engine/include/transport/efa_transport/efa_context.h
++++ b/mooncake-transfer-engine/include/transport/efa_transport/efa_context.h
+@@ -141,7 +141,9 @@ class EfaContext {
+     // Hot-path submit: post a batch of slices to `peer_fi_addr` via the
+     // shared endpoint.  Handles WR / CQ reservation, MR descriptor prep,
+     // and the fi_write / fi_read burst under post_lock_.  Called by
+-    // EfaEndPoint::submitPostSend once the peer is connected.
++    // EfaEndPoint::submitPostSend once the peer is connected.  Returns
++    // ERR_PEER_STALLED, with the unposted slices in failed_slice_list, when
++    // libfabric refused every post to the peer for 30 s; 0 otherwise.
+     int submitSlicesOnPeer(fi_addr_t peer_fi_addr,
+                            std::vector<Transport::Slice*>& slice_list,
+                            std::vector<Transport::Slice*>& failed_slice_list);
+diff --git a/mooncake-transfer-engine/src/transport/efa_transport/efa_context.cpp b/mooncake-transfer-engine/src/transport/efa_transport/efa_context.cpp
+index fd323c2..fd44763 100644
+--- a/mooncake-transfer-engine/src/transport/efa_transport/efa_context.cpp
++++ b/mooncake-transfer-engine/src/transport/efa_transport/efa_context.cpp
+@@ -19,6 +19,7 @@
+ 
+ #include <atomic>
+ #include <cassert>
++#include <chrono>
+ #include <cstring>
+ #include <fstream>
+ #include <iomanip>
+@@ -992,9 +993,11 @@ int EfaContext::submitPostSend(
+         for (auto* slice : failed_slice_list) slice->markFailed();
+ 
+         // Drop peer handle if it is no longer connected after submit,
+-        // freeing its AV entry for reuse.  Under the shared-endpoint model
+-        // this is cheap (no fid_ep to destroy).
+-        if (rc != 0 && !ep->connected()) {
++        // freeing its AV entry for reuse, or if libfabric kept refusing its
++        // posts (ERR_PEER_STALLED, see submitSlicesOnPeer): the next submit
++        // then redoes the handshake.  Under the shared-endpoint model this
++        // is cheap (no fid_ep to destroy).
++        if (rc == ERR_PEER_STALLED || (rc != 0 && !ep->connected())) {
+             deleteEndpoint(peer_nic_path);
+         }
+     }
+@@ -1012,6 +1015,19 @@ int EfaContext::submitSlicesOnPeer(
+     // 2. Prepare MR descriptors and op contexts outside the lock
+     // 3. Hold post_lock_ once for the entire batch of fi_write calls
+     const int kMaxBackoffYields = 100000;
++    // A post refused with -FI_EAGAIN is retried, for at most kEagainLimit
++    // after the first refusal that follows an accepted post.  libfabric
++    // refuses every post to a peer whose handshake packet it has not
++    // received, and the peer sends that packet once per AV entry: when our
++    // AV entry for the peer was replaced after the peer sent it (a passive
++    // handshake on a connected endpoint replaces it), the packet never comes
++    // and every post is refused.  Past the limit the remaining slices fail
++    // and ERR_PEER_STALLED makes submitPostSend drop the peer handle; the
++    // next submit redoes the address handshake, which replaces the AV
++    // entries on both sides, so the peer sends the packet again.
++    const auto kEagainLimit = std::chrono::seconds(30);
++    bool refused = false;  // the last post returned -FI_EAGAIN
++    std::chrono::steady_clock::time_point refused_since;
+     // Not globalConfig().max_cqe: that is the requested value, while max_cqe_
+     // is what this device's CQ was actually opened with (see construct()).
+     const int cq_limit = static_cast<int>(max_cqe_);
+@@ -1031,6 +1047,23 @@ int EfaContext::submitSlicesOnPeer(
+     std::vector<Transport::Slice*> retry_slices;
+     while (cursor < slice_list.size() || !retry_slices.empty()) {
+         if (!retry_slices.empty()) {
++            if (std::chrono::steady_clock::now() - refused_since >
++                kEagainLimit) {
++                LOG(ERROR) << "EFA submitSlicesOnPeer: every post to fi_addr "
++                           << peer_fi_addr << " returned FI_EAGAIN for "
++                           << kEagainLimit.count() << " s, failing "
++                           << retry_slices.size() +
++                                  (slice_list.size() - cursor)
++                           << " slices and dropping the peer handle";
++                failed_slice_list.insert(failed_slice_list.end(),
++                                         retry_slices.begin(),
++                                         retry_slices.end());
++                for (size_t i = cursor; i < slice_list.size(); ++i) {
++                    failed_slice_list.push_back(slice_list[i]);
++                }
++                slice_list.clear();
++                return ERR_PEER_STALLED;
++            }
+             // Splice retry slices back in at the current cursor so the next
+             // pass picks them up.  O(retry_slices.size()) per retry wave,
+             // which is bounded by valid_count of the last batch.
+@@ -1159,7 +1192,12 @@ int EfaContext::submitSlicesOnPeer(
+                 }
+                 if (ret == 0) {
+                     entry.slice->status = Transport::Slice::PENDING;
++                    refused = false;
+                 } else if (ret == -FI_EAGAIN) {
++                    if (!refused) {
++                        refused = true;
++                        refused_since = std::chrono::steady_clock::now();
++                    }
+                     delete entry.op_ctx;
+                     int not_posted = valid_count - i;
+                     wr_depth_.fetch_sub(not_posted, std::memory_order_acq_rel);

@@ -62,6 +62,28 @@ class ControllerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Workload slice 1'):
             controller.propose(samples)
 
+    def test_closed_loop_controller_decides_from_session_inputs_of_the_same_slices(self):
+        workers = measured_workers(self.urls)
+        for worker in workers.values():
+            worker['host_kv_tokens'] = 2.95e6
+        controller = SplitController(dict(workers=workers), self.urls, self.initial, experts=256, top_k=8, robots=40)
+        samples = router_samples(self.initial, dict(snapshot(), completed_workload=WINDOW_WORKLOAD), wall=5000.)
+        part = dict(sessions=dict(first=dict(share=.1, prompt=1000., vision=0.),
+                                  stay=dict(share=.9, previous_prompt=40000., previous_output=3000., new=600.,
+                                            gpu_share=.5),
+                                  moved=dict(share=0., previous_prompt=0., previous_output=0., new=0.),
+                                  turn_vision=0.),
+                    fixed_s=1., steps=100., context=50000.)
+        bounds = [(p[0]['wall'], p[-1]['wall']) for p in minute_slices(samples, 60.)]
+        sessions = dict(interval=part, slices=[part] * len(bounds), peak=dict(mean=67.2e3, sd=44.3e3), bounds=bounds)
+        decision = controller.propose(samples, sessions)
+        self.assertEqual((decision['rule'], decision['slices']), ('closed_loop_standard_error', 10))
+        self.assertIs(decision['sessions'], sessions)
+        with self.assertRaisesRegex(ValueError, 'Session inputs do not cover'):
+            controller.propose(samples, dict(sessions, bounds=bounds[1:]))
+        with self.assertRaisesRegex(ValueError, 'Session inputs do not cover'):
+            controller.propose(samples)
+
     def test_slices_share_observed_boundaries(self):
         samples = [dict(at=10.+3*i) for i in range(201)]
         parts = minute_slices(samples)
@@ -279,7 +301,7 @@ class ServedExpertsTests(unittest.TestCase):
             model=Path(td)/'vision';model.mkdir()  # a multimodal model: the counts are under text_config
             (model/'config.json').write_text(json.dumps(dict(text_config=dict(n_routed_experts=384,num_experts_per_tok=8))))
             paths['/vision/model_info']=str(model)
-            model=Path(td)/'dense';model.mkdir()  # a dense multimodal model (Qwen3.5): no routed experts
+            model=Path(td)/'dense';model.mkdir()  # a dense model: no routed experts in either config
             (model/'config.json').write_text(json.dumps(dict(text_config=dict(num_hidden_layers=64))))
             paths['/dense/model_info']=str(model)
             class Engines(http.server.BaseHTTPRequestHandler):
@@ -293,7 +315,7 @@ class ServedExpertsTests(unittest.TestCase):
             try:
                 self.assertEqual(served_experts([url+'a',url+'b']),(256,8))
                 self.assertEqual(served_experts([url+'vision']),(384,8))
-                self.assertEqual(served_experts([url+'dense',url+'dense']),(1,1))
+                self.assertIsNone(served_experts([url+'dense']))
                 with self.assertRaisesRegex(ValueError,'one expert configuration'):
                     served_experts([url+'a',url+'c'])
             finally:server.shutdown()
@@ -336,7 +358,8 @@ def test_worker_capacities_use_the_launch_cap_else_the_engine_computed_one():
         'http://flag': dict(max_total_num_tokens=1000, max_running_requests=256, tp_size=4,
                             internal_states=[dict(effective_max_running_requests_per_dp=200)]),
         'http://auto': dict(max_total_num_tokens=2000, max_running_requests=None, tp_size=4,
-                            internal_states=[dict(effective_max_running_requests_per_dp=1024)] * 2),
+                            internal_states=[dict(effective_max_running_requests_per_dp=1024,
+                                                  host_cache=dict(kv_tokens=500))] * 2),
     }
     original = api.http_json
     api.http_json = lambda url, timeout=10, headers=None: replies[url.removesuffix('/server_info')]
@@ -344,5 +367,6 @@ def test_worker_capacities_use_the_launch_cap_else_the_engine_computed_one():
         caps = api.worker_capacities([dict(node='node0', url='http://flag'), dict(node='node1', url='http://auto')])
     finally:
         api.http_json = original
-    assert caps == {'node0': dict(kv_capacity_tokens=1000, max_running_requests=256, tp_size=4),
-                    'node1': dict(kv_capacity_tokens=2000, max_running_requests=2048, tp_size=4)}
+    assert caps == {'node0': dict(kv_capacity_tokens=1000, max_running_requests=256, tp_size=4, host_kv_tokens=None),
+                    'node1': dict(kv_capacity_tokens=2000, max_running_requests=2048, tp_size=4,
+                                  host_kv_tokens=1000)}

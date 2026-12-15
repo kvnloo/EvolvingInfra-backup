@@ -474,6 +474,11 @@ class HybridCacheController(BaseHiCacheController):
                 "hicache_storage_pass_prefix_keys must be bool, got "
                 f"{type(hicache_storage_pass_prefix_keys).__name__}"
             )
+        # Timeout parameters measured on the deployment replace the config's.
+        if envs.SGLANG_PREFETCH_TIMEOUT_BASE_S.get() > 0:
+            prefetch_timeout_base = envs.SGLANG_PREFETCH_TIMEOUT_BASE_S.get()
+        if envs.SGLANG_PREFETCH_TIMEOUT_PER_KI_TOKEN_S.get() > 0:
+            prefetch_timeout_per_ki_token = envs.SGLANG_PREFETCH_TIMEOUT_PER_KI_TOKEN_S.get()
 
         return (
             extra_config,
@@ -1959,7 +1964,7 @@ class HybridCacheController(BaseHiCacheController):
         # Emit PrefetchAck to prefetch_sync_queue, even the operation has been canceled by the
         # scheduler thread.  The prefetch sync thread expects the same number of PrefetchAck objects
         # to perform all_reduce.
-        self.prefetch_sync_queue.put(
+        self._prefetch_sync_queue_of(operation).put(
             PrefetchAck(
                 rid=operation.request_id,
                 operation=operation,
@@ -2248,14 +2253,18 @@ class HybridCacheController(BaseHiCacheController):
             self._all_reduce(
                 packed,
                 torch.distributed.ReduceOp.MIN,
-                self.prefetch_completion_sync_groups,
+                self._prefetch_completion_groups_of(ack.operation),
             )
             for i, pool in enumerate(PoolName):
                 ack.pool_hits[pool.value] = packed[i].item()
 
-    def prefetch_sync_thread_func(self) -> None:
-        """Synchronize progressive ACKs and publish PP ticket completion."""
-        prefetch_sync_queue = self.prefetch_sync_queue
+    def prefetch_sync_thread_func(self, lane: int = 0) -> None:
+        """Synchronize progressive ACKs and publish PP ticket completion (one
+        thread per IO lane; ``lane`` 1 is the small-prefetch lane)."""
+        prefetch_sync_queue = (
+            self.prefetch_sync_queue_small if lane else self.prefetch_sync_queue
+        )
+        ack_queue = self.ack_prefetch_queue_small if lane else self.ack_prefetch_queue
         while not self.storage_stop_event.is_set() or not prefetch_sync_queue.empty():
             try:
                 ack = prefetch_sync_queue.get(block=True, timeout=1)
@@ -2266,7 +2275,7 @@ class HybridCacheController(BaseHiCacheController):
                     continue
                 self._reduce_prefetch_ack(ack)
                 if not getattr(ack.operation, "is_pp_broadcast", False):
-                    self.ack_prefetch_queue.put(ack)
+                    ack_queue.put(ack)
                     continue
 
                 operation = ack.operation

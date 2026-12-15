@@ -37,8 +37,9 @@ class HostPublication:
 class PearResultPublisher:
     """All target DMA windows are on one writer stream; publications use a dedicated stream."""
 
-    def __init__(self, min_mib, stream, rank):
+    def __init__(self, min_mib, stream, rank, always=False):
         self.min_bytes = min_mib << 20
+        self.always = always
         self.stream = stream
         self.rank = rank
         self.dma_lock = Lock()
@@ -126,10 +127,8 @@ class PearResultPublisher:
             self._reap()
         if self.verifies % 512 == 0:
             self._log()
-        if not self.dma:
-            return None
-        size = self._active_dma_bytes()
-        if not size:
+        size = self._active_dma_bytes() if self.dma else 0
+        if not size and not self.always:
             return None
         if len(self.pending) >= 8:
             self.pending_limit += 1
@@ -178,9 +177,9 @@ def configure_pear_result_publication(scheduler, min_mib, rank):
     controller = getattr(scheduler.tree_cache, "cache_controller", None)
     group = getattr(controller, "mem_pool_host", None)
     pool = getattr(getattr(group, "anchor_entry", None), "host_pool", None)
-    # Only PEAR tree verify and the actual target MHA page-first staged writer
-    # participate. Other algorithms, pool types and transfer backends keep their path.
-    if getattr(worker, "_tree_cfg", None) is None or not (
+    # Only DFLASH verify (tree or linear) and the actual target MHA page-first staged
+    # writer participate. Other algorithms, pool types and transfer backends keep their path.
+    if not hasattr(worker, "pear_result_publisher") or not (
         isinstance(pool, MHATokenToKVPoolHost)
         and pool.layout == "page_first" and pool.can_use_write_back_jit
         and controller.l2_transfer_engine.io_backend == "kernel"
@@ -192,7 +191,9 @@ def configure_pear_result_publication(scheduler, min_mib, rank):
         scheduler.forward_stream, scheduler.copy_stream, scheduler.schedule_stream,
         transfers.device_to_host_stream, transfers.host_to_device_stream,
     ))
-    publisher = PearResultPublisher(min_mib, stream, rank)
+    from decoupled_engine.srt.environ import envs
+
+    publisher = PearResultPublisher(min_mib, stream, rank, always=envs.SGLANG_PEAR_EARLY_RESULT_ALWAYS.get())
     pool.pear_result_publisher = publisher
     worker.pear_result_publisher = publisher
-    logger.info("PEAR early result ready rank=%d min_mib=%d target_pool=%s", rank, min_mib, type(pool).__name__)
+    logger.info("PEAR early result ready rank=%d min_mib=%d always=%s target_pool=%s", rank, min_mib, publisher.always, type(pool).__name__)

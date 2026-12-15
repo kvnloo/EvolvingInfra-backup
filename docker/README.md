@@ -118,6 +118,19 @@ comma-separated, in the GPU-to-devices JSON of `--disaggregation-ib-device` and
 `examples/modal/node.py` `nic_map` builds that map by PCI locality. `--build-arg
 MOONCAKE_USE_EFA=OFF` builds the RDMA-only engine.
 
+`patches/mooncake-efa-eagain-limit.patch` bounds the EFA transport's retry of a post that libfabric
+refuses with `FI_EAGAIN`: after 30 s without an accepted post to a peer, the remaining slices fail
+and the peer handle is dropped, so the next transfer to that peer redoes the handshake. Upstream
+retries without a limit, and a peer whose libfabric handshake packet was lost to a replaced address
+entry is refused forever.
+
+`patches/mooncake-efa-peer-records.patch` keeps every peer address in libfabric's address vector
+until the engine exits. libfabric keeps one record per address with its handshake state, and a peer
+sends its handshake once per record: upstream removes and re-inserts the address when a connection
+is re-established, and the new record then waits for a handshake that never comes. The patch also
+releases the endpoint lock during the handshake RPC: upstream holds it, so two engines that connect
+to each other at the same time each block the other's listener until the 60 s RPC timeout.
+
 ## Environment
 
 The image sets only the values every deployment needs (`SGLANG_DISAGGREGATION_*_TIMEOUT=3600`,

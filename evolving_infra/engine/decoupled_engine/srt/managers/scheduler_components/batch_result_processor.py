@@ -54,6 +54,9 @@ from decoupled_engine.srt.sampling.sampling_params import (
     get_request_reasoning_end_token_ids,
 )
 from decoupled_engine.srt.speculative.base_spec_worker import BaseSpecWorker
+from decoupled_engine.srt.speculative.pear_lattice_dump import (
+    record_finished as record_lattice_output,
+)
 from decoupled_engine.srt.speculative.dspark_components.dspark_synthetic_oracle import (
     sample_synthetic_oracle_num_correct_drafts_cpu,
     solve_chain_accept_prob,
@@ -1394,6 +1397,9 @@ class SchedulerBatchResultProcessor:
                 new_accept_len = len(next_token_id)
                 self._maybe_update_reasoning_tokens(req, next_token_id)
             req.update_finish_state(new_accept_len)
+            if is_spec and req.finished():
+                # SGLANG_PEAR_LATTICE_DUMP: the outputs its lattices replay against.
+                record_lattice_output(req)
 
             if sampling_mask_finish_reason is not None:
                 self._handle_sampling_mask_abort(req)

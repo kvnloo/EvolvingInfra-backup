@@ -12,7 +12,8 @@ import json
 # A measured P model (four terms, warm-up packing and restore ratio), a measured D model, and an interval's workload
 # with two minute slices.
 PREFILL_MODEL = dict(coefficients=[.01, .0001, 1e-9, .00001], tokens_per_step=4096., restored_per_cached_token=.5)
-DECODE_MODEL = dict(coefficients=[.02, .001, .01], draft_tokens=6, batch_support=list(range(1, 129)))
+DECODE_MODEL = dict(coefficients=[.02, .001, .01], feature_schema=['steps', 'requests', 'expert_fraction'],
+                    draft_tokens=6, batch_support=list(range(1, 129)))
 WORK = dict(uncached=8192., cached=40000., pairs=8192*44096., output=800., context=50000., acceptance=3.)
 MINUTES = [dict(work=WORK, decode_population=30), dict(work=dict(WORK, output=900.), decode_population=30)]
 

@@ -32,6 +32,7 @@ requests (stall-dumps/; the Python stacks go to the worker logs). A worker's "en
 environment variables. A phase's "router_extra" adds router flags and "router_drop" leaves out
 flags of ROUTER_ARGS that take no value (such as "--symmetric-pd-decode-host-return"). A phase may
 override the plan's
+"late_decode_candidates" (the router's --pd-late-decode-candidates: all, or a count),
 "protocol" ("auto": EFA when the plan's bench read across nodes over EFA, else TCP), "peer_kv",
 "gdn_cache", "engine_env", "engine_code", "mem_fraction_static" (symmetric workers' static
 memory share; unset, MEM_FRACTION_STATIC; null, the engine resolves it) and "fi_log_level" (libfabric's FI_LOG_LEVEL for an EFA
@@ -74,7 +75,6 @@ IMAGE_CONFIG = dict(layout_type="qwen3_5", image_token_id=248056, patch_size=16,
 BASE_ARGS = [
     "--model-path", MODEL, "--trust-remote-code", "--tp-size", "4",
     "--speculative-algorithm", "DFLASH", "--speculative-draft-model-path", DRAFT,
-    "--speculative-num-draft-tokens", "8",
     "--page-size", str(PAGE), "--context-length", "262144", "--mamba-ssm-dtype", "float32",
     "--mamba-radix-cache-strategy", "extra_buffer", "--mamba-track-interval", "256",
     "--mm-preprocess-cache-size-mb", "4096",
@@ -84,7 +84,7 @@ BASE_ARGS = [
     # usage.prompt_tokens_details.cached_tokens, which the replay scorer reads (reporting only)
     "--enable-cache-report",
 ]
-SPEC_ARGS = ("--speculative-algorithm", "--speculative-draft-model-path", "--speculative-num-draft-tokens")
+SPEC_ARGS = ("--speculative-algorithm", "--speculative-draft-model-path")
 # Symmetric workers' static memory share. With the final switches the engine resolves 0.757, and under
 # 48 sessions (prefill and decode in one engine, or 1P1D over EFA) each engine's first GPU then peaks at
 # 79,357 of 81,559 MiB (2,202 MiB free; the other GPUs 4,083-5,097 MiB): the peak moves with the share
@@ -205,9 +205,15 @@ def engine_command(w: dict, plan: dict, nics: dict, trace_dir: str) -> list[str]
         events = {"publisher": "zmq", "endpoint": f"tcp://*:{w['kv_events']}",
                   "replay_endpoint": f"tcp://*:{w['kv_events'] + 1}"}
         peer_trace = trace_dir.replace(f"/{TRACE_SUBDIR}/", "/peer-trace/")  # per-pull and per-lookup records
+        # peer_reader_slot: the peer KV reader (host-to-host reads into this worker's host pool) uses
+        # the RDMA devices of that slot's GPUs on the node, through a dedicated Mooncake engine. On AWS
+        # EFA nodes a device that writes host memory delays the host-memory reads of the GPU on its PCIe
+        # switch, which slows that GPU's kernels launched outside CUDA graphs.
+        reader_slot = w.get("peer_reader_slot")
+        reader_devices = devices if tcp or reader_slot is None else ib_devices(nics, 4 * reader_slot)
         peer_backend = {"backend_name": "peer_kv",
                         "module_path": "decoupled_engine.srt.mem_cache.storage.peer_kv.peer_kv_backend",
-                        "class_name": "PeerKVBackend", "interface_v1": 1, "ib_device": devices,
+                        "class_name": "PeerKVBackend", "interface_v1": 1, "ib_device": reader_devices,
                         "trace_dir": peer_trace + "/reader"}
         cmd += [
             "--incremental-streaming-output",  # the prepared path's streams carry each chunk's new tokens
@@ -297,22 +303,35 @@ def indexer_command(config: str, output: str) -> list[str]:
     return [SERVICE_PY, "-m", "evolving_infra.router.indexer", "--config", config, "--output", output]
 
 
-def frontend_config(ws: list, ips: list) -> dict:
-    return dict(node_id="t0", config_id=CONFIG_ID, model_path=MODEL,
+def frontend_nodes(phase: dict, n_nodes: int) -> list[int]:
+    """The node of each frontend (T) of a phase. Default: one T on node 0. With "frontends": N, T i runs on
+    node i mod n_nodes, as examples/modal/stack.py lays them out (one T per replay process; run_trie.py's
+    process i uses T i mod N)."""
+    n = int(phase.get("frontends") or 0)
+    return [0] if n <= 0 else [i % n_nodes for i in range(n)]
+
+
+def frontend_url(ips: list, i: int, node: int) -> str:
+    return f"http://{ips[node]}:{FRONTEND_PORT + i}"
+
+
+def frontend_config(ws: list, ips: list, i: int = 0, node: int = 0, p_image_dedup: bool = False) -> dict:
+    # p_image_dedup: prefill uploads carry only images not yet sent to that worker (frontend README).
+    return dict(node_id=f"t{i}", p_image_dedup=p_image_dedup, config_id=CONFIG_ID, model_path=MODEL,
                 tokenize_endpoint=worker_url(ws[0], ips) + "/tokenize",
                 targets={worker_url(w, ips) + "/generate": CONFIG_ID for w in ws},
                 page_size=PAGE, context_length=262144, hash_mode="dynamo", is_eagle=False, cache_salt=None,
                 callback_targets=[f"http://{ips[0]}:{ROUTER_PORT}/symmetric_pd/events"],
                 callback_timeout_seconds=5, callback_outbox_max_plans=4096,
                 # Workers fetch a request's uploaded frames from here when a D prefills locally.
-                public_url=f"http://{ips[0]}:{FRONTEND_PORT}", image_config=IMAGE_CONFIG,
+                public_url=frontend_url(ips, i, node), image_config=IMAGE_CONFIG,
                 max_body_bytes=256 * 2**20, max_response_bytes=64 * 2**20, max_staging_bytes=16 * 2**30,
                 ttl_seconds=3600, request_timeout_seconds=7200)
 
 
-def frontend_command(path: str) -> list[str]:
+def frontend_command(path: str, i: int = 0) -> list[str]:
     return [SERVICE_PY, "-m", "evolving_infra.router.frontend", "--config", path,
-            "--host", "0.0.0.0", "--port", str(FRONTEND_PORT)]
+            "--host", "0.0.0.0", "--port", str(FRONTEND_PORT + i)]
 
 
 def prepared_config(ips: list) -> dict:
@@ -321,18 +340,20 @@ def prepared_config(ips: list) -> dict:
                                            image_config=IMAGE_CONFIG)})
 
 
-def replay_env(ips: list, retention_enabled: bool = False) -> dict:
+def replay_env(ips: list, retention_enabled: bool = False, frontend_nodes: list | None = None) -> dict:
     """EVOLVING_INFRA_REPLAY for benchmarks/replay/run_trie.py: the prepared path through the phase's
-    frontend and router; the symmetric engines stream each chunk's new tokens only
-    (--incremental-streaming-output) and end agent branches when retention is enabled."""
-    return dict(router_url=ROUTER_URL, tokenizer_urls=[f"http://{ips[0]}:{FRONTEND_PORT}"], config_id=CONFIG_ID,
+    frontend(s) (``frontend_nodes``: the node of each T, default one T on node 0) and router; the symmetric
+    engines stream each chunk's new tokens only (--incremental-streaming-output) and end agent branches
+    when retention is enabled."""
+    urls = [frontend_url(ips, i, n) for i, n in enumerate(frontend_nodes or [0])]
+    return dict(router_url=ROUTER_URL, tokenizer_urls=urls, config_id=CONFIG_ID,
                 model_name=SERVED, model_path=MODEL, incremental_streaming_output=True, cache_salt=None,
                 timeout_s=3600, retention_enabled=retention_enabled)
 
 
 # The PEAR robot replay (benchmarks/trie/docs/pear-libero-replay.md) beside run_trie.py's paper preset:
 # PEAR's sampling, one image version per episode copy.
-REPLAY_ARGS = dict(temperature=1.0, top_p=0.95, top_k=-1, image_copy_variants="true")
+REPLAY_ARGS = dict(temperature=1.0, top_p=0.95, top_k=20, image_copy_variants="true")
 
 
 def trie_command(step: dict, outdir: str, i: int, n_gpus: int) -> list[str]:
@@ -367,6 +388,12 @@ def router_command(phase: dict, ws: list, ips: list, rundir: str, query_url: str
             cmd.remove("--symmetric-pd-no-kv-session-retention")
         cmd.append("--symmetric-pd-kv-session-retention")
         cmd[cmd.index("--symmetric-pd-import-cache-policy") + 1] = "retain"
+    if phase.get("late_decode_candidates") is not None:
+        # Late D choose: decode candidates per request (ROUTER_ARGS: all).
+        cmd[cmd.index("--pd-late-decode-candidates") + 1] = str(phase["late_decode_candidates"])
+    for flag, value in phase.get("router_values", {}).items():
+        # A phase's router_values sets the value of a valued flag of ROUTER_ARGS.
+        cmd[cmd.index(flag) + 1] = str(value)
     if query_url:
         cmd += ["--kv-indexer-url", query_url]
     if phase.get("role_control") or phase.get("controller"):
@@ -403,9 +430,10 @@ def controller_config(phase: dict, ws: list, ips: list, run_dir: str, token_file
                      initial_role=w.get("role", "decode"))
                 for w in ws]
     # The scratch directory (trace mirrors, the frozen fit snapshot) lives in the synced run directory,
-    # so a failed fit can be reproduced from the Volume.
+    # so a failed fit can be reproduced from the Volume. The router writes its placement trace to the phase
+    # directory (router_command), the parent of run_dir.
     return dict(c, router_url=ROUTER_URL, role_control_token_file=token_file, run_dir=run_dir,
-                scratch_dir=f"{run_dir}/scratch",
+                scratch_dir=f"{run_dir}/scratch", placement_trace=f"{run_dir.rsplit('/', 1)[0]}/router-placement.jsonl",
                 hosts=[dict(index=i, ip=ip) for i, ip in enumerate(ips)], workers=workers_)
 
 
@@ -437,10 +465,13 @@ def check_plan(plan: dict) -> None:
         assert ph.get("protocol", "efa") in ("efa", "rdma", "tcp", "auto"), ph.get("protocol")
         assert ph.get("protocol") != "auto" or plan.get("bench"), "an auto phase needs the plan's bench"
         check_router_drop(ph.get("router_drop", []))
+        assert 0 <= int(ph.get("frontends") or 0) <= 64, ph.get("frontends")
+        assert not ph.get("frontends") or ph.get("frontend"), "frontends needs the phase's frontend"
         names = set()
         for w in phase_workers(ph):
             assert 0 <= w["node"] < plan["n_nodes"] and w["slot"] in (0, 1), w
             assert w.get("kind", "plain") in ("plain", "ar", "scorer", "symmetric"), w
+            assert w.get("peer_reader_slot") in (None, 0, 1), w
             assert w["name"] not in names, f"{w['name']} twice in phase {ph['name']}"
             names.add(w["name"])
         for st in ph.get("steps", []):

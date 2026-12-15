@@ -1,0 +1,351 @@
+diff --git a/mooncake-transfer-engine/include/transport/efa_transport/efa_context.h b/mooncake-transfer-engine/include/transport/efa_transport/efa_context.h
+index fad08ad..29bebad 100644
+--- a/mooncake-transfer-engine/include/transport/efa_transport/efa_context.h
++++ b/mooncake-transfer-engine/include/transport/efa_transport/efa_context.h
+@@ -189,9 +189,6 @@ class EfaContext {
+     // has the raw address bytes (e.g. loopback).
+     int insertPeerAddrBytes(const uint8_t* addr, size_t len, fi_addr_t& out);
+ 
+-    // Remove a peer from the AV.  No-op if fi_addr is FI_ADDR_UNSPEC.
+-    void removePeerAddr(fi_addr_t fi_addr);
+-
+     // Compatibility methods (libfabric doesn't use lid/gid like ibverbs)
+     uint16_t lid() const { return 0; }
+     std::string gid() const { return localAddr(); }
+diff --git a/mooncake-transfer-engine/include/transport/efa_transport/efa_endpoint.h b/mooncake-transfer-engine/include/transport/efa_transport/efa_endpoint.h
+index 7b886be..9acb96e 100644
+--- a/mooncake-transfer-engine/include/transport/efa_transport/efa_endpoint.h
++++ b/mooncake-transfer-engine/include/transport/efa_transport/efa_endpoint.h
+@@ -24,6 +24,7 @@
+ 
+ #include <atomic>
+ #include <cstdint>
++#include <mutex>
+ #include <string>
+ #include <vector>
+ 
+@@ -57,7 +58,17 @@ struct EfaOpContext {
+ //   1. construct()            : trivial; no libfabric resources allocated.
+ //   2. setupConnectionsByActive(peer): handshake -> fi_av_insert -> CONNECTED.
+ //   3. submitPostSend()       : delegates to EfaContext::submitSlicesOnPeer.
+-//   4. disconnect() / dtor    : fi_av_remove(peer_fi_addr_).
++//   4. disconnect() / dtor    : forgets peer_fi_addr_; the AV entry stays.
++//
++// No peer address is ever removed from the AV.  The provider keeps one
++// record per peer address with its handshake state ("my handshake was
++// sent to this peer", "this peer's handshake was received").  An RDMA read
++// waits for the peer's handshake, and a peer sends its handshake once per
++// record.  A removed and re-inserted address gets a new record that waits
++// for a handshake the peer already sent, so every read to that peer would
++// be refused with FI_EAGAIN.  fi_av_insert of an address already in the AV
++// returns its existing slot, so a new handle for the same peer reuses the
++// record created on first contact.
+ class EfaEndPoint {
+    public:
+     using HandShakeDesc = TransferMetadata::HandShakeDesc;
+@@ -100,6 +111,10 @@ class EfaEndPoint {
+    private:
+     void disconnectUnlocked();
+ 
++    // Point this handle at the peer's EFA address (hex) and mark it
++    // CONNECTED.  Takes lock_ itself, never across a handshake RPC.
++    int attachPeerAddr(const std::string& peer_addr);
++
+    public:
+     const std::string toString() const;
+ 
+@@ -122,14 +137,14 @@ class EfaEndPoint {
+     std::atomic<Status> status_;
+ 
+     RWSpinlock lock_;  // protects peer_nic_path_ and status_
++    // Serializes active handshakes to this peer.  Held across the handshake
++    // RPC; the passive path never takes it, so a peer's handshake request
++    // is answered while our own request to that peer is in flight.
++    std::mutex connect_mutex_;
+     std::string peer_nic_path_;
+     fi_addr_t peer_fi_addr_;  // slot in context_.av()
+-    // Last peer EFA address successfully inserted into the AV.  Used to
+-    // make passive handshakes idempotent: when both peers initiate a
+-    // handshake concurrently (the common case under bilateral sglang PD
+-    // traffic), the second passive handshake carries the same EFA
+-    // address as the cached value, and we can skip the fi_av_remove/
+-    // fi_av_insert churn entirely.
++    // EFA address (hex) of the peer behind peer_fi_addr_.  A handshake that
++    // carries the same address leaves the handle as it is.
+     std::string cached_peer_addr_;
+ };
+ 
+diff --git a/mooncake-transfer-engine/src/transport/efa_transport/efa_context.cpp b/mooncake-transfer-engine/src/transport/efa_transport/efa_context.cpp
+index fd44763..5ad857a 100644
+--- a/mooncake-transfer-engine/src/transport/efa_transport/efa_context.cpp
++++ b/mooncake-transfer-engine/src/transport/efa_transport/efa_context.cpp
+@@ -726,7 +726,7 @@ int EfaContext::deleteEndpoint(const std::string& peer_nic_path) {
+         ep = it->second;
+         peer_map_.erase(it);
+     }
+-    if (ep) ep->disconnect();  // runs fi_av_remove
++    if (ep) ep->disconnect();  // the peer's AV entry stays (see EfaEndPoint)
+     return 0;
+ }
+ 
+@@ -808,14 +808,6 @@ int EfaContext::insertPeerAddrBytes(const uint8_t* addr, size_t len,
+     return 0;
+ }
+ 
+-void EfaContext::removePeerAddr(fi_addr_t fi_addr) {
+-    if (fi_addr == FI_ADDR_UNSPEC) return;
+-    int ret = fi_av_remove(av_, &fi_addr, 1, 0);
+-    if (ret) {
+-        LOG(WARNING) << "fi_av_remove failed: " << fi_strerror(-ret);
+-    }
+-}
+-
+ bool EfaContext::tryLoopbackCopy(Transport::Slice* slice) {
+     // Only intra-process self-transfers qualify.  We compare the SERVER name
+     // (host:rpc_port), NOT the full nic path: local_server_name embeds this
+@@ -992,11 +984,11 @@ int EfaContext::submitPostSend(
+         int rc = ep->submitPostSend(peer_slices, failed_slice_list);
+         for (auto* slice : failed_slice_list) slice->markFailed();
+ 
+-        // Drop peer handle if it is no longer connected after submit,
+-        // freeing its AV entry for reuse, or if libfabric kept refusing its
+-        // posts (ERR_PEER_STALLED, see submitSlicesOnPeer): the next submit
+-        // then redoes the handshake.  Under the shared-endpoint model this
+-        // is cheap (no fid_ep to destroy).
++        // Drop peer handle if it is no longer connected after submit, or if
++        // libfabric kept refusing its posts (ERR_PEER_STALLED, see
++        // submitSlicesOnPeer): the next submit then redoes the handshake.
++        // Under the shared-endpoint model this is cheap (no fid_ep to
++        // destroy, and the peer's AV entry stays).
+         if (rc == ERR_PEER_STALLED || (rc != 0 && !ep->connected())) {
+             deleteEndpoint(peer_nic_path);
+         }
+diff --git a/mooncake-transfer-engine/src/transport/efa_transport/efa_endpoint.cpp b/mooncake-transfer-engine/src/transport/efa_transport/efa_endpoint.cpp
+index 7357a22..b6e5a14 100644
+--- a/mooncake-transfer-engine/src/transport/efa_transport/efa_endpoint.cpp
++++ b/mooncake-transfer-engine/src/transport/efa_transport/efa_endpoint.cpp
+@@ -40,18 +40,23 @@ void EfaEndPoint::setPeerNicPath(const std::string& peer_nic_path) {
+ }
+ 
+ int EfaEndPoint::setupConnectionsByActive() {
+-    RWSpinlock::WriteGuard guard(lock_);
+-    if (status_.load(std::memory_order_relaxed) == CONNECTED) return 0;
+-
+-    // Loopback: handshake against ourselves.  Use the binary overload
+-    // so we avoid hex-encoding the local address just to have
+-    // insertPeerAddr decode it right back.
+-    if (context_.nicPath() == peer_nic_path_) {
+-        const auto& bytes = context_.localEpAddrBytes();
+-        int ret = context_.insertPeerAddrBytes(bytes.data(), bytes.size(),
+-                                               peer_fi_addr_);
++    // Only the active path takes connect_mutex_, so a passive handshake
++    // from this peer is answered while our request to it is in flight.
++    // Holding lock_ across the RPC instead deadlocks two engines that
++    // connect to each other at the same time: each listener thread waits
++    // for the lock its engine's RPC holds, until the RPC times out (60 s).
++    std::lock_guard<std::mutex> connect_guard(connect_mutex_);
++    std::string peer_nic_path;
++    {
++        RWSpinlock::ReadGuard guard(lock_);
++        if (status_.load(std::memory_order_relaxed) == CONNECTED) return 0;
++        peer_nic_path = peer_nic_path_;
++    }
++
++    // Loopback: handshake against ourselves.
++    if (context_.nicPath() == peer_nic_path) {
++        int ret = attachPeerAddr(context_.localEpAddr());
+         if (ret != 0) return ret;
+-        status_.store(CONNECTED, std::memory_order_release);
+         LOG(INFO) << "EFA loopback connection established: " << toString();
+         return 0;
+     }
+@@ -59,13 +64,13 @@ int EfaEndPoint::setupConnectionsByActive() {
+     // Exchange addresses via the transfer-metadata handshake RPC.
+     TransferMetadata::HandShakeDesc local_desc, peer_desc;
+     local_desc.local_nic_path = context_.nicPath();
+-    local_desc.peer_nic_path = peer_nic_path_;
++    local_desc.peer_nic_path = peer_nic_path;
+     local_desc.efa_addr = context_.localEpAddr();
+ 
+-    auto peer_server_name = getServerNameFromNicPath(peer_nic_path_);
+-    auto peer_nic_name = getNicNameFromNicPath(peer_nic_path_);
++    auto peer_server_name = getServerNameFromNicPath(peer_nic_path);
++    auto peer_nic_name = getNicNameFromNicPath(peer_nic_path);
+     if (peer_server_name.empty() || peer_nic_name.empty()) {
+-        LOG(ERROR) << "Parse peer EFA nic path failed: " << peer_nic_path_;
++        LOG(ERROR) << "Parse peer EFA nic path failed: " << peer_nic_path;
+         return ERR_INVALID_ARGUMENT;
+     }
+ 
+@@ -78,11 +83,8 @@ int EfaEndPoint::setupConnectionsByActive() {
+         return ERR_REJECT_HANDSHAKE;
+     }
+ 
+-    rc = context_.insertPeerAddr(peer_desc.efa_addr, peer_fi_addr_);
++    rc = attachPeerAddr(peer_desc.efa_addr);
+     if (rc != 0) return rc;
+-    cached_peer_addr_ = peer_desc.efa_addr;
+-
+-    status_.store(CONNECTED, std::memory_order_release);
+     VLOG(1) << "EFA connection established: " << toString()
+             << " peer_fi_addr=" << peer_fi_addr_;
+     return 0;
+@@ -90,17 +92,18 @@ int EfaEndPoint::setupConnectionsByActive() {
+ 
+ int EfaEndPoint::setupConnectionsByPassive(const HandShakeDesc& peer_desc,
+                                            HandShakeDesc& local_desc) {
+-    RWSpinlock::WriteGuard guard(lock_);
+-
+-    if (peer_desc.peer_nic_path != context_.nicPath() ||
+-        peer_desc.local_nic_path != peer_nic_path_) {
+-        local_desc.reply_msg = "EFA nic path inconsistency";
+-        LOG(ERROR) << "Invalid argument: peer EFA nic path inconsistency"
+-                   << " peer_nic_path=" << peer_desc.peer_nic_path
+-                   << " context_.nicPath()=" << context_.nicPath()
+-                   << " local_nic_path=" << peer_desc.local_nic_path
+-                   << " peer_nic_path_=" << peer_nic_path_;
+-        return ERR_REJECT_HANDSHAKE;
++    {
++        RWSpinlock::ReadGuard guard(lock_);
++        if (peer_desc.peer_nic_path != context_.nicPath() ||
++            peer_desc.local_nic_path != peer_nic_path_) {
++            local_desc.reply_msg = "EFA nic path inconsistency";
++            LOG(ERROR) << "Invalid argument: peer EFA nic path inconsistency"
++                       << " peer_nic_path=" << peer_desc.peer_nic_path
++                       << " context_.nicPath()=" << context_.nicPath()
++                       << " local_nic_path=" << peer_desc.local_nic_path
++                       << " peer_nic_path_=" << peer_nic_path_;
++            return ERR_REJECT_HANDSHAKE;
++        }
+     }
+ 
+     if (peer_desc.efa_addr.empty()) {
+@@ -109,58 +112,58 @@ int EfaEndPoint::setupConnectionsByPassive(const HandShakeDesc& peer_desc,
+         return ERR_REJECT_HANDSHAKE;
+     }
+ 
+-    // Classify this passive handshake so we can emit the right log level
+-    // without changing functional behavior: the AV reinsert below must
+-    // still happen on every handshake because libfabric's EFA provider
+-    // tracks per-peer transport state that depends on a fresh
+-    // fi_av_insert (e.g. provider-internal AH activation and RNR state).
+-    // Skipping reinsert caused request-level stalls under bilateral
+-    // sglang P/D load even when the peer EFA address was unchanged.
+-    //
+-    // Log semantics:
+-    //   * Same cached peer address → benign symmetric handshake under
+-    //     bilateral traffic.  Demote to INFO to keep decode logs readable
+-    //     without hiding real reconnects.
+-    //   * Different cached peer address → genuine reconnect (peer
+-    //     restart, port reshuffle that reached disconnect first, etc.).
+-    //     Keep at WARNING so it stays visible.
+-    if (status_.load(std::memory_order_relaxed) == CONNECTED) {
+-        if (!cached_peer_addr_.empty() &&
+-            peer_desc.efa_addr == cached_peer_addr_) {
+-            VLOG(1) << "EFA passive handshake (same peer addr): " << toString();
+-        } else {
+-            LOG(WARNING) << "Re-establish EFA connection: " << toString();
+-        }
+-        disconnectUnlocked();
+-    }
+-
+-    int ret = context_.insertPeerAddr(peer_desc.efa_addr, peer_fi_addr_);
++    // A handshake from a peer this handle already points at (a concurrent
++    // handshake from both sides, or the peer dropped its handle) leaves the
++    // AV entry and its provider record as they are: the peer's record keeps
++    // its handshake state too, see the class comment.
++    int ret = attachPeerAddr(peer_desc.efa_addr);
+     if (ret != 0) {
+         local_desc.reply_msg = "Failed to insert peer address";
+         return ret;
+     }
+-    cached_peer_addr_ = peer_desc.efa_addr;
+ 
+     local_desc.local_nic_path = context_.nicPath();
+-    local_desc.peer_nic_path = peer_nic_path_;
++    local_desc.peer_nic_path = peer_desc.local_nic_path;
+     local_desc.efa_addr = context_.localEpAddr();
+     // reply_msg empty on success
+ 
+-    status_.store(CONNECTED, std::memory_order_release);
+     VLOG(1) << "EFA connection established (passive): " << toString();
+     return 0;
+ }
+ 
++int EfaEndPoint::attachPeerAddr(const std::string& peer_addr) {
++    {
++        // Read lock: senders hold it across their posts, and read locks
++        // stack, so a repeated handshake does not wait for them.
++        RWSpinlock::ReadGuard guard(lock_);
++        if (status_.load(std::memory_order_relaxed) == CONNECTED &&
++            cached_peer_addr_ == peer_addr)
++            return 0;
++    }
++    RWSpinlock::WriteGuard guard(lock_);
++    if (status_.load(std::memory_order_relaxed) == CONNECTED) {
++        if (cached_peer_addr_ == peer_addr) return 0;
++        LOG(WARNING) << "EFA peer address changed (peer restarted): "
++                     << toString();
++    }
++    // An address already in the AV returns its existing slot.
++    fi_addr_t fi_addr = FI_ADDR_UNSPEC;
++    int ret = context_.insertPeerAddr(peer_addr, fi_addr);
++    if (ret != 0) return ret;
++    peer_fi_addr_ = fi_addr;
++    cached_peer_addr_ = peer_addr;
++    status_.store(CONNECTED, std::memory_order_release);
++    return 0;
++}
++
+ void EfaEndPoint::disconnect() {
+     RWSpinlock::WriteGuard guard(lock_);
+     disconnectUnlocked();
+ }
+ 
+ void EfaEndPoint::disconnectUnlocked() {
+-    if (peer_fi_addr_ != FI_ADDR_UNSPEC) {
+-        context_.removePeerAddr(peer_fi_addr_);
+-        peer_fi_addr_ = FI_ADDR_UNSPEC;
+-    }
++    // The AV entry stays, see the class comment.
++    peer_fi_addr_ = FI_ADDR_UNSPEC;
+     cached_peer_addr_.clear();
+     status_.store(UNCONNECTED, std::memory_order_release);
+ }
+@@ -191,13 +194,10 @@ int EfaEndPoint::submitPostSend(
+     }
+ 
+     // Hold a read lock for the entire submit window so setPeerNicPath() /
+-    // disconnect() (which take the write lock) cannot fi_av_remove() our
+-    // slot while an fi_write() inside submitSlicesOnPeer is still in
+-    // flight.  The previous code latched peer_fi_addr_ under the lock and
+-    // released it before calling into the context, leaving a race: a
+-    // concurrent peer reconnect could remove the AV entry after the latch,
+-    // and libfabric would segfault on the stale fi_addr_t.  Read locks
+-    // stack, so multiple senders to the same peer still submit in parallel.
++    // disconnect() (which take the write lock) cannot change peer_fi_addr_
++    // while an fi_write() inside submitSlicesOnPeer is still in flight.
++    // Read locks stack, so multiple senders to the same peer still submit
++    // in parallel.
+     RWSpinlock::ReadGuard guard(lock_);
+ 
+     // Re-check status under the lock — a racing disconnect() could have
+diff --git a/mooncake-transfer-engine/src/transport/efa_transport/efa_transport.cpp b/mooncake-transfer-engine/src/transport/efa_transport/efa_transport.cpp
+index b4a6353..e835095 100644
+--- a/mooncake-transfer-engine/src/transport/efa_transport/efa_transport.cpp
++++ b/mooncake-transfer-engine/src/transport/efa_transport/efa_transport.cpp
+@@ -883,10 +883,10 @@ int EfaTransport::warmupSegment(const std::string& segment_name) {
+                     if (ep->connected()) return 0;
+                     int rc = ep->setupConnectionsByActive();
+                     if (rc != 0) {
+-                        // Handshake failed: drop the peer handle so the AV
+-                        // slot is freed and the next warmup retry starts
+-                        // clean.  Cheap under the shared-endpoint model —
+-                        // no fi_endpoint teardown required.
++                        // Handshake failed: drop the peer handle so the
++                        // next warmup retry starts clean.  Cheap under the
++                        // shared-endpoint model — no fi_endpoint teardown
++                        // required.
+                         ctx->deleteEndpoint(path);
+                     }
+                     return rc;

@@ -40,7 +40,8 @@ WEIGHTS = os.environ.get("PEAR_WEIGHTS", "pear-specdec-weights")
 INPUTS = os.environ.get("PEAR_INPUTS", "pear-specdec-inputs")
 # H100 only ("!": Modal never moves the function to another GPU type), on AWS p5 nodes, whose
 # RDMA devices are EFA: the engines use Mooncake's EFA transport (MOONCAKE_PROTOCOL=efa).
-GPU = "H100!:8"
+# PEAR_GPU overrides the GPU type (e.g. "H200:8" with PEAR_CLOUD=gcp, MOONCAKE_PROTOCOL=rdma plans).
+GPU = os.environ.get("PEAR_GPU", "H100!:8")
 CLOUD = os.environ.get("PEAR_CLOUD", "aws")
 # Host memory: 8 TP processes x 62 GB pinned HiCache (496 GB) plus engines, router and clients.
 MEMORY_MIB = 1_000_000
@@ -55,13 +56,19 @@ def dockerfile_image(context: Path) -> modal.Image:
     the engine's code would rebuild Mooncake, rdma-core and the router. The lines before the engine
     section become the first layer on the base image; each later section is a layer of its own
     (with the Dockerfile's ARG and SHELL lines), so a change to the engine or a service rebuilds
-    only its layer and the ones after it."""
+    only its layer and the ones after it. A context whose Dockerfile ends with a "Mooncake EFA post
+    limit" section (an image context that rebuilds Mooncake's engine.so on top of an existing image)
+    gets that section as one more layer."""
     lines = (context / "docker" / "Dockerfile").read_text().splitlines()
+    # PEAR_MOONCAKE_USE_EFA=OFF builds Mooncake without its EFA transport: with it, Mooncake's Python
+    # initialize installs TCP for every protocol but "efa", so InfiniBand / RoCE nodes need OFF.
+    if efa := os.environ.get("PEAR_MOONCAKE_USE_EFA"):
+        lines = [f"ARG MOONCAKE_USE_EFA={efa}" if l.startswith("ARG MOONCAKE_USE_EFA=") else l for l in lines]
     base = next(l.split("=", 1)[1] for l in lines if l.startswith("ARG BASE_IMAGE="))
     start = next(i for i, l in enumerate(lines) if l.startswith("FROM ")) + 1
     common = [l for l in lines[start:] if l.startswith(("ARG ", "SHELL "))]
     cuts = [i for i, l in enumerate(lines) if (m := SECTION.match(l)) and m.group(1) in
-            ("engine", "frontend, indexer, planner", "replay client")]
+            ("engine", "frontend, indexer, planner", "replay client", "Mooncake EFA post limit")]
     parts = [lines[start:cuts[0]]] + [common + lines[a:b] for a, b in zip(cuts, cuts[1:] + [len(lines)])]
     image = modal.Image.from_registry(base)
     for part in parts:
@@ -175,8 +182,11 @@ class OneNode:
 
 
 # One machine outside a cluster (no RDMA devices): single-node plans with Mooncake over TCP.
+# PEAR_SINGLE_CLOUD pins the machine's cloud (unset: any cloud).
 SINGLE = dict(NODE, gpu=GPU)
 SINGLE.pop("cloud")
+if os.environ.get("PEAR_SINGLE_CLOUD"):
+    SINGLE["cloud"] = os.environ["PEAR_SINGLE_CLOUD"]
 
 
 @app.function(**SINGLE)

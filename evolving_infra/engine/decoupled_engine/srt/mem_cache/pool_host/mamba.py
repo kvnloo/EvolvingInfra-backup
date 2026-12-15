@@ -20,6 +20,7 @@ from decoupled_engine.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
     get_allocator_from_storage,
 )
+from decoupled_engine.srt.mem_cache.pool_host.slot_allocator import PageSlotAllocator
 from decoupled_engine.srt.utils import is_cuda, is_hip, is_npu, is_xpu
 
 _is_cuda = is_cuda()
@@ -388,7 +389,22 @@ class MambaPoolHost(HostKVCache):
         return tensor.contiguous().view(torch.uint8).reshape(-1)
 
     @synchronized
+    def enable_peer_serving(self, *, reserve_pages: int) -> None:
+        """Keep the free list in PageSlotAllocator (one slot per page) with a
+        ``reserve_pages``-slot reserve, so the PeerKVServicer pins the slots a
+        peer reads and a pinned slot that the tree frees still counts in
+        available_size() on every TP rank. Only on a fresh pool."""
+        if self.slot_allocator is not None or self.available_size() != self.size:
+            raise ValueError("Enable peer serving only on a fresh host pool")
+        self.slot_allocator = PageSlotAllocator(
+            self.size, 1, reserve_pages=reserve_pages, lock=self.lock, name="mamba"
+        )
+        del self.mem_state, self.free_slots, self.release_slots, self.num_release_slots
+
+    @synchronized
     def clear(self):
+        if self.slot_allocator is not None:
+            return self.slot_allocator.clear()
         self.mem_state = torch.zeros(
             (self.size,), dtype=torch.uint8, device=self.device
         )
@@ -396,11 +412,16 @@ class MambaPoolHost(HostKVCache):
         self.release_slots = []
         self.num_release_slots = 0
 
+    @synchronized
     def available_size(self):
+        if self.slot_allocator is not None:
+            return self.slot_allocator.available_size()
         return len(self.free_slots) + self.num_release_slots
 
     @synchronized
     def alloc(self, need_size: int) -> Optional[torch.Tensor]:
+        if self.slot_allocator is not None:
+            return self.slot_allocator.alloc(need_size)
         assert need_size % self.page_size == 0, (
             "The requested size should be a multiple of the page size."
         )
@@ -416,6 +437,8 @@ class MambaPoolHost(HostKVCache):
 
     @synchronized
     def free(self, indices: torch.Tensor) -> int:
+        if self.slot_allocator is not None:
+            return self.slot_allocator.free(indices)
         indices_cpu = indices.cpu()
         if indices_cpu.numel() == 0:
             return 0

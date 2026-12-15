@@ -136,45 +136,6 @@ class DynamicCapacityTests(unittest.TestCase):
                          [[],['2'],['2','3'],['0']])
         self.assertEqual(result['selected']['changed'],['0'])
 
-    def test_prefill_preference_uses_the_best_rate_and_includes_the_boundary(self):
-        # Starting at 5P, the middle candidates are each within 5% of a neighbour.
-        # Only 1P through 3P reach 95% of the maximum. 3P is exactly on the boundary.
-        roles = {str(i): 'prefill' if i < 5 else 'decode' for i in range(6)}
-        rates = {1: 100., 2: 98., 3: 95., 4: 94., 5: 88.}
-        minutes = [dict(work={}, decode_population=None) for _ in range(3)]
-
-        def estimate(workers, candidate, work, **kwargs):
-            rate = rates[list(candidate.values()).count('prefill')]
-            return dict(system_rps=rate, prefill_rps=rate, decode_rr_rps=rate)
-
-        with patch('evolving_infra.planner.policy.split_policy.capacities', side_effect=estimate):
-            def proposal():
-                return decide({n: {} for n in roles}, roles, {}, minutes=minutes,
-                              experts=1, top_k=1, prefill_preference_tolerance=.05)
-            choice = proposal()
-            self.assertEqual(choice['action'], 'switch')
-            self.assertEqual(list(choice['selected']['roles'].values()).count('prefill'), 3)
-            self.assertEqual(choice['prefill_preference_min_rps'], 95.)
-            rates[5] = 97.
-            # The incumbent is also an option. At 97 RPS it has more P workers than the maximum.
-            self.assertEqual(proposal()['action'], 'hold')
-
-    def test_prefill_preference_keeps_the_original_switch_gates(self):
-        roles = {str(i): 'prefill' if i < 2 else 'decode' for i in range(5)}
-        per_minute = {1: (96., 96.), 2: (90., 90.), 3: (100., 100.), 4: (130., 64.)}
-        minutes = [dict(work={'minute': i}, decode_population=None) for i in range(2)]
-
-        def estimate(workers, candidate, work, **kwargs):
-            rate = per_minute[list(candidate.values()).count('prefill')][work['minute']]
-            return dict(system_rps=rate, prefill_rps=rate, decode_rr_rps=rate)
-
-        with patch('evolving_infra.planner.policy.split_policy.capacities', side_effect=estimate):
-            choice = decide({n: {} for n in roles}, roles, {'minute': 0}, minutes=minutes,
-                            experts=1, top_k=1, prefill_preference_tolerance=.05)
-        self.assertEqual(list(choice['selected']['roles'].values()).count('prefill'), 3)
-        unstable = next(c for c in choice['candidates'] if list(c['roles'].values()).count('prefill') == 4)
-        self.assertFalse(unstable['minute_gain']['eligible'])
-
     def test_unestimable_node_is_passed_over(self):
         def estimate(workers, roles, work, **kwargs):
             if 'prefill' in (roles['1'],roles['3']):

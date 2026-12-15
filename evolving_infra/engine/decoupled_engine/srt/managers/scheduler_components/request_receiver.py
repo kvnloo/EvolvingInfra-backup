@@ -62,6 +62,16 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _shm_broadcast(tp_group) -> bool:
+    """SGLANG_SCHED_RECV_SHM_BROADCAST: the TP leader sends the received requests through the
+    TP group's shared-memory message queue (present with SGLANG_USE_MESSAGE_QUEUE_BROADCASTER)
+    instead of gloo broadcasts. The broadcast readout then counts seconds but not bytes."""
+    return (
+        envs.SGLANG_SCHED_RECV_SHM_BROADCAST.get()
+        and getattr(tp_group, "mq_broadcaster", None) is not None
+    )
+
+
 @dataclass(kw_only=True, slots=True, frozen=True)
 class SchedulerRequestReceiver:
     recv_from_tokenizer: Union[zmq.Socket, ScriptedTokenizerRecvProxy, RustServer]
@@ -311,7 +321,11 @@ class SchedulerRequestReceiver:
                 src = tp_group.ranks[0] if tp_size != 1 else None
                 is_src = tp_size == 1 or tp_group.rank == src
                 flag = self.step_sync_flag_source() if is_src else True
-                if tp_size != 1:
+                if tp_size != 1 and _shm_broadcast(tp_group):
+                    recv_reqs, flag = tp_group.broadcast_object(
+                        (recv_reqs, flag) if is_src else None, src=0
+                    )
+                elif tp_size != 1:
                     recv_reqs, flag = broadcast_pyobj_with_flag(
                         recv_reqs,
                         flag,
@@ -323,13 +337,18 @@ class SchedulerRequestReceiver:
                 self.step_sync_flag_sink(flag)
             elif tp_size != 1:
                 tp_group = get_parallel().tp_group
-                recv_reqs = broadcast_pyobj(
-                    recv_reqs,
-                    tp_group.rank,
-                    tp_group.cpu_group,
-                    src=tp_group.ranks[0],
-                    **size_kw,
-                )
+                if _shm_broadcast(tp_group):
+                    recv_reqs = tp_group.broadcast_object(
+                        recv_reqs if tp_group.rank == tp_group.ranks[0] else None, src=0
+                    )
+                else:
+                    recv_reqs = broadcast_pyobj(
+                        recv_reqs,
+                        tp_group.rank,
+                        tp_group.cpu_group,
+                        src=tp_group.ranks[0],
+                        **size_kw,
+                    )
         return recv_reqs
 
     def unwrap_pickle_wrapper(self, recv_reqs: Optional[List]) -> None:

@@ -205,6 +205,39 @@ def test_unavailable_source_and_suffix_take_normal_writer(monkeypatch, caplog):
     )
 
 
+def _offer(tree, tokens, tid):
+    p = InsertParams(key=RadixKey(array("q", tokens)), value=tree.allocator.alloc(len(tokens)))
+    p.mamba_value = tree.pool.mamba_allocator.alloc(1)
+    source = ("p:31200", "boot:4", tid, 0, f"r{tid}", len(tokens))
+    return tree.core.node_by_id(import_insert(tree.cache, p, source).last_device_node)
+
+
+def _statuses(caplog):
+    return [
+        r.getMessage().split("status=")[1].split()[0]
+        for r in caplog.records
+        if "PEAR_INPUT_HOST_MIRROR rid" in r.getMessage()
+    ]
+
+
+@pytest.mark.usefixtures("rules")
+def test_several_imports_are_mirrored_at_once(monkeypatch, caplog):
+    tree = Tree()
+    mirror, starts, local, cleared = setup_mirror(monkeypatch, tree, 8)
+    mirror.max_jobs = 2
+    with caplog.at_level(logging.INFO):
+        tips = [_offer(tree, list(range(100 * i, 100 * i + 8)), i + 1) for i in range(3)]
+        # The first two hold both jobs; the third is written back by D right away.
+        assert len(mirror.jobs) == 2 and sum(n for _, n, _ in local) == 8
+        for _ in range(17):
+            mirror.advance()
+    assert mirror.jobs == {} and len(cleared) == 2 and len(starts) == 2
+    assert all(tip.backuped for tip in tips)
+    # Mirrored imports wrote no KV locally, only their GDN slot.
+    assert sum(n for _, n, _ in local) == 8 and sum(n for _, _, n in local) == 3
+    assert _statuses(caplog) == ["busy", "complete", "complete"]
+
+
 @pytest.mark.usefixtures("rules")
 def test_expiry_waits_for_io_ownership_before_local_fallback(monkeypatch):
     tree = Tree()

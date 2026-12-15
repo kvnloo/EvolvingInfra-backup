@@ -42,11 +42,20 @@ def launch_wall(row):
     return row["ts"] - row["dur_ms"] / 1000
 
 
+def decode_schema(experts):
+    """Names of the D step features: the expert fraction only for a model with routed experts."""
+    return ["steps", "requests", *(["expert_fraction"] if experts is not None else []), "context_tokens"]
+
+
 def decode_features(row, experts, top_k):
-    """[1, batch, expert fraction] of one D step: the fraction of routed experts its batch*draft tokens activate."""
+    """[1, batch, expert fraction, context tokens] of one D step (no expert fraction for a dense model, `experts`
+    None): the fraction of routed experts its batch*draft tokens activate, and the tokens its requests attend to."""
     b = row["launch_bs"]
-    q = row["spec_num_draft_tokens"] or 1
-    return [1.0, b, _expert_fraction(b * q, experts, top_k)]
+    features = [1.0, b]
+    if experts is not None:
+        q = row["spec_num_draft_tokens"] or 1
+        features.append(_expert_fraction(b * q, experts, top_k))
+    return features + [row["launch_seq_lens_sum"]]
 
 
 @cache

@@ -37,11 +37,21 @@ class _MirrorJob:
 
 
 class PearInputHostMirror:
-    """Scheduler-owned. The native storage prefetch owns staging and its final ACK."""
+    """Scheduler-owned. The native storage prefetch owns staging and its final ACK.
 
-    def __init__(self, cache):
+    At most ``max_jobs`` imports are mirrored at once (SGLANG_PEAR_INPUT_HOST_MIRROR_JOBS);
+    an import that finds them all taken is backed up by D's own writer ("busy")."""
+
+    def __init__(self, cache, max_jobs: int = 1):
         self.cache = cache
-        self.job: _MirrorJob | None = None
+        # Active jobs by operation id, in the order every TP rank created them.
+        self.jobs: dict[str, _MirrorJob] = {}
+        self.max_jobs = max(1, int(max_jobs))
+
+    @property
+    def job(self) -> _MirrorJob | None:
+        """The oldest active job, None when no import is being mirrored."""
+        return next(iter(self.jobs.values()), None)
 
     @staticmethod
     def supported(cache):
@@ -125,9 +135,9 @@ class PearInputHostMirror:
             oid = f"pear-input-mirror:{tid:x}:{attempt}"
         handle = CacheRequestHandle(oid, 0)
         key_length = len(key) if key is not None else 0
-        # One bounded GPU hold/peer operation per D. This state is installed
-        # and retired on TP-agreed transitions, independent of a rank's action.
-        available = self.job is None
+        # At most max_jobs bounded GPU holds/peer operations per D. Jobs are
+        # installed and retired on TP-agreed transitions, independent of a rank's action.
+        available = len(self.jobs) < self.max_jobs
         if available:
             missing = -1
             if (
@@ -167,7 +177,7 @@ class PearInputHostMirror:
                         or node.component_data[ComponentType.MAMBA].value is not None
                     ):
                         locks.append((node_id, c.inc_lock_ref(node_id).to_dec_params()))
-                self.job = _MirrorJob(
+                self.jobs[oid] = _MirrorJob(
                     handle,
                     rid,
                     address,
@@ -186,19 +196,18 @@ class PearInputHostMirror:
         self._record(rid, handle, "ineligible" if available else "busy", 0, 0, local, 0)
 
     def expired_event(self):
-        job = self.job
-        if (
-            job is not None
-            and not job.expired
-            and self.cache._peer_control_leader()
-            and time.monotonic() >= job.deadline
-        ):
-            return {"type": "pear_input_mirror_timeout", "operation_id": job.handle.rid}
+        """The timeout event of the oldest job past its deadline (one per pass)."""
+        if not self.jobs or not self.cache._peer_control_leader():
+            return None
+        now = time.monotonic()
+        for job in self.jobs.values():
+            if not job.expired and now >= job.deadline:
+                return {"type": "pear_input_mirror_timeout", "operation_id": job.handle.rid}
         return None
 
     def expire(self, oid):
-        job = self.job
-        if job is None or job.handle.rid != oid or job.expired:
+        job = self.jobs.get(oid)
+        if job is None or job.expired:
             return
         job.expired = True
         info = self.cache.ongoing_prefetch.get(job.handle)
@@ -239,9 +248,11 @@ class PearInputHostMirror:
         return True
 
     def advance(self):
-        job = self.job
-        if job is None:
-            return
+        # Every rank walks the jobs in creation order, so their votes pair up.
+        for job in list(self.jobs.values()):
+            self._advance_job(job)
+
+    def _advance_job(self, job):
         if job.reading:
             # Native existing prefetch sync retires or discards the operation
             # on every rank at the same scheduler boundary.
@@ -268,7 +279,7 @@ class PearInputHostMirror:
     def _finish(self, job, loaded, status):
         c = self.cache
         local = Counter()
-        self.job = None
+        self.jobs.pop(job.handle.rid, None)
         try:
             # A partial hit can split an edge. Rebuild each action so the
             # uncovered tail and each independently owned GDN state are saved.
@@ -312,8 +323,8 @@ class PearInputHostMirror:
         )
 
     def clear(self):
-        job, self.job = self.job, None
-        if job is not None:
+        jobs, self.jobs = list(self.jobs.values()), {}
+        for job in jobs:
             self.cache.release_aborted_request(job.handle)
             for node_id, lock in reversed(job.locks):
                 self.cache.dec_lock_ref(node_id, lock)

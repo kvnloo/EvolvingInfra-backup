@@ -31,7 +31,7 @@ TRUE_P = [0.09, 4.3e-5, 1.5e-10, 4.0e-7]  # s/step, s/new token, s/pair, s/resto
 
 
 
-TRUE_D = [0.009, 7.0e-4, 0.011]  # s, s/request, s * expert fraction
+TRUE_D = [0.009, 7.0e-4, 0.011, 3.7e-9]  # s, s/request, s * expert fraction, s/context token
 
 
 
@@ -73,14 +73,15 @@ def synth_decode(rng, t0, t1):
     steps, t, it = [], t0, 0
     while t < t1:
         b, first = rng.choice([4, 8, 16, 32, 64, 96, 128, 192]), True
+        context = rng.uniform(10000, 90000)  # tokens per request; varies apart from the batch
         stop = t + rng.uniform(20, 60)
         while t < stop:
             frac = -math.expm1(b * DRAFT * math.log1p(-TOP_K / EXPERTS))
-            dur = (TRUE_D[0] + TRUE_D[1] * b + TRUE_D[2] * frac) * rng.uniform(0.98, 1.02)
+            dur = (TRUE_D[0] + TRUE_D[1] * b + TRUE_D[2] * frac + TRUE_D[3] * b * context) * rng.uniform(0.98, 1.02)
             it += 1
             steps.append(dict(forward_iter=it, ts=t + dur, launch_mono=t, dur_ms=dur * 1e3, mode="decode", bs=b,
                               after_idle=first, new_prefill_tokens=0, decode_tokens=int(b * 3.5),
-                              spec_num_draft_tokens=DRAFT, launch_bs=b, launch_seq_lens_sum=b * 30000,
+                              spec_num_draft_tokens=DRAFT, launch_bs=b, launch_seq_lens_sum=int(b * context),
                               prefill_attention_pairs=None, launch_context_source="batch_sum"))
             t, first = t + dur, False
         t += rng.uniform(1, 5)

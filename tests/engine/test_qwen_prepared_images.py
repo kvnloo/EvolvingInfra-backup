@@ -9,6 +9,7 @@ import base64
 import hashlib
 import io
 import json
+import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -239,6 +240,45 @@ def test_recovery_fetches_checks_and_preprocesses_the_originals():
     for item, raw in zip(decode.mm_items, FILES):
         pixels = HF(images=[Image.open(io.BytesIO(raw))], return_tensors="pt")["pixel_values"]
         assert torch.equal(item.feature, pixels)
+
+
+def test_a_prefill_keeps_its_uploads_and_their_recovery_needs_no_owner(tmp_path, monkeypatch):
+    monkeypatch.setenv("SGLANG_PEAR_IMAGE_CACHE_DIR", str(tmp_path))
+    proc = processor()
+    run(proc, UPLOADS, request())
+    proc.io_executor.shutdown(wait=True)
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(
+        hashlib.sha256(raw).hexdigest() for raw in FILES)
+    with Owner() as owner:
+        decode = run(processor(), None, request(prepared_image_source=owner.source, kv_import={"x": 1}))
+        qwen_vl.materialize_prepared_images(decode.mm_items, processor=SimpleNamespace(image_processor=HF))
+        assert owner.bodies == []
+    for item, raw in zip(decode.mm_items, FILES):
+        pixels = HF(images=[Image.open(io.BytesIO(raw))], return_tensors="pt")["pixel_values"]
+        assert torch.equal(item.feature, pixels)
+
+
+def test_a_fetched_image_is_kept_and_a_damaged_file_is_fetched_again(tmp_path, monkeypatch):
+    monkeypatch.setenv("SGLANG_PEAR_IMAGE_CACHE_DIR", str(tmp_path))
+    with Owner() as owner:
+        decode = run(processor(), None, request(prepared_image_source=owner.source, kv_import={"x": 1}))
+        qwen_vl.materialize_prepared_images(decode.mm_items, processor=SimpleNamespace(image_processor=HF))
+        assert [body["image_index"] for body in owner.bodies] == [0, 1]
+        (tmp_path / hashlib.sha256(FILES[0]).hexdigest()).write_bytes(b"not the image")
+        again = run(processor(), None, request(prepared_image_source=owner.source, kv_import={"x": 1}))
+        qwen_vl.materialize_prepared_images(again.mm_items, processor=SimpleNamespace(image_processor=HF))
+        assert [body["image_index"] for body in owner.bodies] == [0, 1, 0]
+    assert (tmp_path / hashlib.sha256(FILES[0]).hexdigest()).read_bytes() == FILES[0]
+    for a, b in zip(again.mm_items, decode.mm_items):
+        assert torch.equal(a.feature, b.feature)
+
+
+def test_the_kept_images_stay_within_their_size_bound(tmp_path):
+    for i in range(10):
+        (tmp_path / f"{i:064x}").write_bytes(bytes(100))
+        os.utime(tmp_path / f"{i:064x}", (i, i))
+    qwen_vl._bound_image_cache(str(tmp_path), 500)
+    assert sorted(p.name for p in tmp_path.iterdir()) == [f"{i:064x}" for i in range(6, 10)]
 
 
 def test_recovery_rejects_a_file_or_processor_that_differs():

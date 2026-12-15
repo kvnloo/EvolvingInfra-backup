@@ -81,11 +81,12 @@ class PipelinedSyncLayout:
     configuration, identical on every rank, so every rank reduces a vector of
     the same size."""
 
-    num_storage: int = 0  # 4 + number of extra release queues, or 0
+    num_storage: int = 0  # 4 + extra release queues (+1 small-prefetch lane), or 0
     has_export: bool = False
     has_peer: bool = False
     track_idle: bool = False
     backfill_fields: int = 0  # header + slots * row width, or 0
+    reserve_fields: int = 0  # dynamic peer pin reserve: one per host pool, or 0
 
     WRITE = 0
     LOAD = 1
@@ -117,8 +118,12 @@ class PipelinedSyncLayout:
         return self.idle + int(self.track_idle)
 
     @property
-    def size(self) -> int:
+    def reserve(self) -> int:
         return self.backfill + self.backfill_fields
+
+    @property
+    def size(self) -> int:
+        return self.reserve + self.reserve_fields
 
 
 @dataclass
@@ -138,6 +143,8 @@ class PendingStepSync:
     extra_pool_names: tuple = ()
     # SwaBackfillManager.lockstep_rows snapshot, or None without backfill.
     backfill: Optional[list] = None
+    # The dynamic peer pin reserve proposal this vector carries (-1: none).
+    reserve_seq: int = -1
 
     def wait(self) -> list[int]:
         if self.work is not None:

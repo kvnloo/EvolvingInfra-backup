@@ -46,17 +46,12 @@ def fit_bundle(*, windows, decode_rows, workers, start, end, experts, top_k,
         own={}
         rows=[w for w in windows if w['node']==node]
         if rows:
-            own_error=None
             try:
                 try:
                     model=fit_prefill(rows,split_time=split,window_secs=window_secs)
                     model['method']=('per_node_five_term_nnls' if len(model['coefficients']) == 5
                                      else 'per_node_four_term_nnls')
                 except ValueError as exc:
-                    own_error=str(exc)
-                    if any(len(w['features'])!=len(predeclared_prefill_shape) for w in rows):
-                        raise ValueError(f'the prefill prior has {len(predeclared_prefill_shape)} terms but '
-                                         'the windows carry vision work (5 terms): give a five-term prior') from exc
                     model=fit_prefill_scale(rows,split_time=split,
                         reference_coefficients=predeclared_prefill_shape,window_secs=window_secs)
                     model['full_fit_unavailable']=str(exc)
@@ -70,8 +65,7 @@ def fit_bundle(*, windows, decode_rows, workers, start, end, experts, top_k,
                              calibration_node=node)
                 own['prefill']=model
             except ValueError as exc:
-                failures[node+':prefill']=(str(exc) if own_error is None
-                                           else f'own fit: {own_error}; prior-shape scale: {exc}')
+                failures[node+':prefill']=str(exc)
         if decode_rows.get(node):
             try:
                 model=fit_decode(decode_rows[node],start=start,end=end,experts=experts,top_k=top_k)
@@ -87,6 +81,7 @@ def fit_bundle(*, windows, decode_rows, workers, start, end, experts, top_k,
     result={}
     for node,worker in workers.items():
         result[node]={k:worker[k] for k in ('kv_capacity_tokens','max_running_requests')}
+        result[node]['host_kv_tokens']=worker.get('host_kv_tokens')
         for role in donors:
             own=profiles[node].get(role)
             result[node][role]=dict(origin='measured' if own else 'same_run_role_prior',
@@ -97,7 +92,7 @@ def fit_bundle(*, windows, decode_rows, workers, start, end, experts, top_k,
             'Only the initial role is measured on each physical node; other roles use declared donors.',
             'Validation residuals are observations, not statistical confidence intervals.',
             'Packing and restore/cached ratio are warmup averages; placement can change them.',
-            'Decode context has no independent fitted term; unobserved batches are extrapolations.',
+            'Unobserved D batches and contexts are extrapolations of the fitted terms.',
             'Mean KV occupancy and finite-population capacity do not guarantee tail latency.',
         ])
 
@@ -171,7 +166,7 @@ def calibrate(args):
     snapshot, records, audit = capture_interval(args, directory, scratch / "calibration" / "snapshot", start=start,
                                                 end=end, roles=roles, mirror=Mirror(scratch / "mirror", args.workers))
     capacities = json.loads((directory / "worker-capacities.json").read_text())
-    experts, top_k = served_experts([w["url"] for w in args.workers])
+    experts, top_k = served_experts([w["url"] for w in args.workers]) or (None, None)
     result = fit_snapshot(snapshot, records, capacities=capacities, replicas=counter_replicas(capacities),
                           experts=experts, top_k=top_k,
                           predeclared_prefill_shape=prior["coefficients"], window_secs=args.slice_secs)

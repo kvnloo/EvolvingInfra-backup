@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import atexit
 import functools
+import itertools
 import json
 import logging
 import os
@@ -298,6 +299,90 @@ class _StoragePrefetchWait(msgspec.Struct):
     expired: bool = False
 
 
+class _PrefetchTrace:
+    """SGLANG_DEBUG_PREFETCH_DIVERGENCE: this rank's recent changes of the live
+    storage-prefetch set, prefetch_from_storage outcomes, admission polls and
+    retry changes, each with the HiCache tick and the calling frames."""
+
+    def __init__(self, maxlen: int = 6000):
+        import collections
+
+        self.events = collections.deque(maxlen=maxlen)
+        self.tick = 0
+        self.warned = False
+
+    def note(self, kind: str, key, detail: str = "") -> None:
+        import sys
+
+        frame = sys._getframe(1)
+        where = []
+        while frame is not None and len(where) < 7:
+            where.append(f"{frame.f_code.co_name}:{frame.f_lineno}")
+            frame = frame.f_back
+        rid = getattr(key, "rid", key)
+        self.events.append(
+            (self.tick, round(time.monotonic(), 4), kind, str(rid), detail, "<".join(where))
+        )
+
+    def dump(self, reason: str, last: int) -> None:
+        logger.error("PREFETCH_TRACE dump (%s): %d of %d events", reason, min(last, len(self.events)), len(self.events))
+        for event in list(self.events)[-last:]:
+            logger.error("PREFETCH_TRACE %s", event)
+
+
+class _TracedPrefetchDict(dict):
+    """ongoing_prefetch that records membership changes in a _PrefetchTrace."""
+
+    def __init__(self, trace: _PrefetchTrace):
+        super().__init__()
+        self._trace = trace
+
+    def __setitem__(self, key, value):
+        if key not in self:
+            self._trace.note("add", key)
+        super().__setitem__(key, value)
+
+    def __delitem__(self, key):
+        self._trace.note("del", key)
+        super().__delitem__(key)
+
+    def pop(self, key, *default):
+        if key in self:
+            self._trace.note("pop", key)
+        return super().pop(key, *default)
+
+    def clear(self):
+        self._trace.note("clear", len(self))
+        super().clear()
+
+
+class _TracedRetries(StoragePrefetchRetries):
+    """StoragePrefetchRetries that records its changes in a _PrefetchTrace."""
+
+    def __init__(self, trace: _PrefetchTrace):
+        super().__init__()
+        self._trace = trace
+
+    def poll_miss(self, req_id, storage_hit_end=None):
+        self._trace.note("retry_miss", req_id, f"end={storage_hit_end} step={self._step}")
+        super().poll_miss(req_id, storage_hit_end)
+
+    def refetch(self, req_id, storage_hit_end=None):
+        self._trace.note("retry_refetch", req_id, f"end={storage_hit_end} step={self._step}")
+        super().refetch(req_id, storage_hit_end)
+
+    def cancel(self, req_id):
+        if req_id in self._pending:
+            self._trace.note("retry_cancel", req_id, f"step={self._step}")
+        super().cancel(req_id)
+
+    def pop_ready(self, waiting_queue, interval, max_attempts):
+        ready = super().pop_ready(waiting_queue, interval, max_attempts)
+        for req, end in ready:
+            self._trace.note("retry_ready", req.rid, f"end={end} step={self._step}")
+        return ready
+
+
 class _OngoingPrefetch(NamedTuple):
     """Tracks an in-flight storage→host prefetch operation."""
 
@@ -576,6 +661,27 @@ class UnifiedRadixCache(BasePrefixCache):
         self._storage_attachment: Optional[StorageAttachment] = None
         # kv-p2p owner-side servicer; set by attach_peer_kv_servicer.
         self.peer_kv_servicer = None
+        # SGLANG_PEER_KV_DYNAMIC_RESERVE: (pool name, host pool, allocator,
+        # component) of every host pool whose pin reserve is re-agreed at the
+        # step sync, and the number of the latest proposal.
+        self._peer_reserve_entries: list = []
+        self._peer_reserve_seq = 0
+        # SGLANG_QUEUED_KV_PROTECT: requests whose pull waits for host room, in
+        # arrival order: rid -> (storage_hit_end, first step pass it may be
+        # issued again). check_prefetch_progress holds them in the queue.
+        self.storage_space_waits: dict[str, tuple[Optional[int], int]] = {}
+        self.storage_space_wait_pass = 0
+        # (pass, tokens) of _host_duplicate_tokens, counted once per pass.
+        self._host_duplicate_tokens_cache: Optional[tuple[int, int]] = None
+        # Logs only: when each waiting pull first waited, and the last log time.
+        self._space_wait_since: dict[str, float] = {}
+        self._pull_rules_last_log = time.monotonic()
+        # SGLANG_REPULL_BY_COST: requests whose pull is issued again (held in the
+        # queue until it is), re-pulls per request, and the absolute end of each
+        # request's landed pull (admission compares its match against it).
+        self._repull_pending: set[str] = set()
+        self._repull_count: dict[str, int] = {}
+        self.prefetch_landed_end_by_reqid: dict = {}
         self.gpu_export_manager = None
         self._gpu_export_has_work = False
         # SGLANG_HICACHE_SKIP_IDLE_SYNC (check_hicache_events, wants_step_sync):
@@ -1092,10 +1198,279 @@ class UnifiedRadixCache(BasePrefixCache):
         """Every rank, in process_input_requests (same point on all)."""
         return self.tree_core.apply_peer_touch(req.node_ids, req.tick, req.touches)
 
+    # ---- SGLANG_QUEUED_KV_PROTECT / SGLANG_REPULL_BY_COST ----
+
+    # Passes a pull waits after its host allocation failed before it is issued
+    # again (a new LOOKUP pins the owner's pages again).
+    _SPACE_RETRY_PASSES = 8
+    # Re-pulls per request after a failed, timed-out or lost pull.
+    _MAX_REPULLS = 2
+
+    def _queued_kv_protect_on(self) -> bool:
+        guard = getattr(self, "queued_prefix_guard", None)
+        return guard is not None and getattr(guard, "mode", None) == "strict"
+
+    def _queued_kv_union_tokens(self) -> int:
+        """Host-only tokens on the paths of the queued requests' host locks and of
+        the in-flight pulls' anchors (each node once). A node that is also on the
+        device is counted by _host_duplicate_tokens. Replicated tree state."""
+        core = self.tree_core
+        root = core.root_node
+        guard = getattr(self, "queued_prefix_guard", None)
+        node_ids = [lock.node_id for lock in guard.locks.values()] if guard else []
+        node_ids.extend(info.anchor_node_id for info in self.ongoing_prefetch.values())
+        seen: set = set()
+        total = 0
+        for node_id in node_ids:
+            try:
+                node = core.node_by_id(node_id)
+            except KeyError:
+                continue
+            while node is not None and node is not root and node.id not in seen:
+                seen.add(node.id)
+                if node.evicted:
+                    total += len(node.key)
+                node = node.parent
+        return total
+
+    def _count_host_duplicate_tokens(self) -> int:
+        """FULL host tokens of the nodes whose KV is also on the device. PEAR host
+        eviction frees host-only text tails only, so these host copies stay while
+        the device copy does. Replicated tree state."""
+        core = self.tree_core
+        settled = core._is_settled_full_host_duplicate
+        return sum(
+            len(node.key)
+            for node in core.full_host_duplicates.values()
+            if not node.deleted and settled(node)
+        )
+
+    def _host_duplicate_tokens(self) -> int:
+        """_count_host_duplicate_tokens, counted once per scheduler pass, at the
+        pass's first host room check: the same point on every rank."""
+        cached = self._host_duplicate_tokens_cache
+        if cached is not None and cached[0] == self.storage_space_wait_pass:
+            return cached[1]
+        total = self._count_host_duplicate_tokens()
+        self._host_duplicate_tokens_cache = (self.storage_space_wait_pass, total)
+        return total
+
+    def host_space_ok(self, span_tokens: int) -> bool:
+        """Whether the KV host pool has room for a pull of ``span_tokens``: the
+        pool minus the pin reserve holds the host copies of device-resident KV,
+        the locked queued KV, the pulls in flight and this span (same on every
+        rank)."""
+        pool = self.host_pool_group.get_pool(PoolName.KV) if self.host_pool_group else None
+        slots = getattr(pool, "slot_allocator", None)
+        if slots is None:
+            return True
+        usable = slots.num_slots - slots.reserve_slots
+        protected = (
+            self._host_duplicate_tokens()
+            + self._queued_kv_union_tokens()
+            + self.cache_controller.prefetch_tokens_occupied
+        )
+        return protected + span_tokens <= usable
+
+    def _wait_for_host_space(
+        self, req_id: str, storage_hit_end: Optional[int], delay_passes: int
+    ) -> None:
+        self.storage_space_waits[req_id] = (
+            storage_hit_end,
+            self.storage_space_wait_pass + delay_passes,
+        )
+        self._count_prefetch_outcome("host_space_waits")
+        self._space_wait_since.setdefault(req_id, time.monotonic())
+
+    def _end_host_space_wait(self, req_id: str) -> None:
+        """The request's pull is issued: account its wait for host room (logs)."""
+        self.storage_space_waits.pop(req_id, None)
+        since = self._space_wait_since.pop(req_id, None)
+        if since is not None:
+            stats = self._prefetch_outcome_stats
+            stats["host_space_wait_ms"] = stats.get("host_space_wait_ms", 0) + (
+                time.monotonic() - since
+            ) * 1e3
+            self._count_prefetch_outcome("host_space_wait_done")
+
+    # Interval of the "HiCache pull rules" log line (TP rank 0).
+    _PULL_RULES_LOG_S = 60.0
+
+    def tick_space_waits(self) -> None:
+        """Once per scheduler pass, before the waiting pulls are re-examined."""
+        self.storage_space_wait_pass += 1
+        now = time.monotonic()
+        if now - self._pull_rules_last_log >= self._PULL_RULES_LOG_S:
+            self._pull_rules_last_log = now
+            if self._is_tp_rank0():
+                self._log_pull_rules()
+
+    def _log_pull_rules(self) -> None:
+        """Cumulative counters of the pull rules and the host room inputs now."""
+        stats = self._prefetch_outcome_stats
+        prefixes = ("host_space_wait", "repull_", "timeout_spared")
+        counters = " ".join(
+            f"{key}={int(stats[key])}" for key in sorted(stats) if key.startswith(prefixes)
+        )
+        cc = self.cache_controller
+        lanes = getattr(cc, "prefetch_io_lane_ops", None)
+        room = ""
+        if self._queued_kv_protect_on():
+            pool = self.host_pool_group.get_pool(PoolName.KV) if self.host_pool_group else None
+            slots = getattr(pool, "slot_allocator", None)
+            if slots is not None:
+                # Not through the per-pass cache: rank 0 alone logs this line, and
+                # a count cached here would set rank 0's host room for the rest of
+                # the pass at another point than on the other ranks, which would
+                # then issue different pulls.
+                room = (
+                    f" usable={slots.num_slots - slots.reserve_slots}"
+                    f" device_copies={self._count_host_duplicate_tokens()}"
+                    f" locked_host_only={self._queued_kv_union_tokens()}"
+                    f" in_flight={cc.prefetch_tokens_occupied}"
+                    f" locks={len(self.queued_prefix_guard.locks)}"
+                )
+        logger.info(
+            "HiCache pull rules: waiting_for_room=%d repull_pending=%d io_lane_ops=%s%s %s",
+            len(self.storage_space_waits),
+            len(self._repull_pending),
+            lanes,
+            room,
+            counters,
+        )
+
+    def repull_cheaper(self, missing_tokens: int, prefix_tokens: int) -> bool:
+        """SGLANG_REPULL_BY_COST: whether pulling ``missing_tokens`` after a local
+        prefix of ``prefix_tokens`` is estimated faster than prefilling them."""
+        if missing_tokens <= 0:
+            return False
+        pages = -(-missing_tokens // self.page_size)
+        pull_s = (
+            envs.SGLANG_REPULL_PULL_FIXED_S.get()
+            + pages * envs.SGLANG_REPULL_PULL_PER_PAGE_S.get()
+        )
+        pairs = missing_tokens * (prefix_tokens + missing_tokens / 2)
+        compute_s = (
+            missing_tokens * envs.SGLANG_REPULL_COMPUTE_PER_TOKEN_S.get()
+            + pairs * envs.SGLANG_REPULL_COMPUTE_PER_PAIR_S.get()
+        )
+        return pull_s < compute_s
+
+    def _maybe_schedule_repull(self, request, operation, reason: str) -> bool:
+        """After a failed or timed-out pull: issue it again (next pass, held in
+        the queue meanwhile) when the estimated pull of its span beats the
+        prefill of those tokens. Every input is rank-agreed."""
+        if not envs.SGLANG_REPULL_BY_COST.get() or getattr(operation, "no_repull", False):
+            return False
+        rid = request.rid
+        missing = int(operation.storage_hit_count or operation.stats_requested_tokens or 0)
+        prefix = int(getattr(operation, "storage_start", 0) or 0)
+        count = self._repull_count.get(rid, 0)
+        if count >= self._MAX_REPULLS or not self.repull_cheaper(missing, prefix):
+            self._count_prefetch_outcome(f"repull_declined_{reason}")
+            return False
+        self._repull_count[rid] = count + 1
+        # A fresh timeout budget for the new pull.
+        self._storage_prefetch_wait.pop(request, None)
+        self.storage_prefetch_retries.refetch(rid)
+        self._repull_pending.add(rid)
+        self._count_prefetch_outcome(f"repull_{reason}")
+        logger.info(
+            "HiCache prefetch re-pull req=%s reason=%s missing=%d prefix=%d attempt=%d",
+            rid,
+            reason,
+            missing,
+            prefix,
+            count + 1,
+        )
+        return True
+
+    def prefetch_landed_end(self, request: CacheRequestHandle) -> int:
+        """The absolute end of the request's landed pull (0: none)."""
+        return self.prefetch_landed_end_by_reqid.get(request, 0)
+
+    def _forget_pull_state(self, request: CacheRequestHandle) -> None:
+        rid = request.rid
+        self.storage_space_waits.pop(rid, None)
+        self._space_wait_since.pop(rid, None)
+        self._repull_pending.discard(rid)
+        self._repull_count.pop(rid, None)
+        self.prefetch_landed_end_by_reqid.pop(request, None)
+
+    def _init_peer_dynamic_reserve(self) -> None:
+        """SGLANG_PEER_KV_DYNAMIC_RESERVE: re-agree the pin reserve of every
+        allocator-owning host pool that has one (KV anchor, Mamba state, SWA)
+        at each step sync. Same configuration on every rank, so every rank
+        adds the same fields to the step-sync vector."""
+        self._peer_reserve_entries = []
+        self._peer_reserve_seq = 0
+        if not envs.SGLANG_PEER_KV_DYNAMIC_RESERVE.get() or self.host_pool_group is None:
+            return
+        components = {
+            PoolName.KV: BASE_COMPONENT_TYPE,
+            PoolName.MAMBA: ComponentType.MAMBA,
+            PoolName.SWA: ComponentType.SWA,
+        }
+        margins = {
+            PoolName.MAMBA: envs.SGLANG_PEER_KV_DYNAMIC_RESERVE_MAMBA_MARGIN.get(),
+        }
+        for entry in self.host_pool_group.allocator_entries():
+            pool = entry.host_pool
+            slots = getattr(pool, "slot_allocator", None)
+            component = components.get(entry.name)
+            if slots is None or slots.reserve_pages <= 0 or component is None:
+                continue
+            margin = margins.get(
+                entry.name, envs.SGLANG_PEER_KV_DYNAMIC_RESERVE_MARGIN_PAGES.get()
+            )
+            with pool.lock:
+                slots.enable_dynamic_reserve(margin)
+            self._peer_reserve_entries.append((entry.name, pool, slots, component))
+            logger.info(
+                "PeerKV dynamic reserve on for host pool %s: at most %d pages, "
+                "margin %d pages",
+                entry.name,
+                slots.max_reserve_pages,
+                slots.margin_pages,
+            )
+
+    def _propose_peer_reserve(self) -> tuple[int, list[int]]:
+        """This rank's reserve proposals, negated (the step sync MIN-reduces,
+        so the reduction yields -(MAX over ranks)), and the proposal number."""
+        entries = getattr(self, "_peer_reserve_entries", None)
+        if not entries:
+            return -1, []
+        self._peer_reserve_seq += 1
+        fields = []
+        for _, pool, slots, _ in entries:
+            with pool.lock:
+                fields.append(-slots.propose_reserve())
+        return self._peer_reserve_seq, fields
+
+    def _install_peer_reserve(self, seq: int, values) -> None:
+        """Install the agreed reserves of proposal ``seq`` (every rank, same
+        lockstep point). A result older than the latest proposal is dropped:
+        pins stay within the latest proposal until its own install. A larger
+        reserve that leaves a pool's available_size() below 0 is made room for
+        here, by host eviction of the deficit."""
+        entries = self._peer_reserve_entries
+        if seq != self._peer_reserve_seq or len(values) != len(entries):
+            return
+        for (_, pool, slots, component), value in zip(entries, values):
+            with pool.lock:
+                slots.install_reserve(-int(value))
+                deficit = -slots.available_size()
+            if deficit > 0:
+                self.evict_host(deficit, component)
+                with pool.lock:
+                    slots.note_deficit_eviction(deficit)
+
     def attach_peer_kv_servicer(self, servicer) -> None:
         """Attach the kv-p2p owner-side servicer (see mem_cache/peer_kv_servicer.py)."""
         self.peer_kv_servicer = servicer
         self.tree_core.peer_kv_servicer = servicer
+        if servicer is not None:
+            self._init_peer_dynamic_reserve()
         self._peer_cache_has_work = False
         self._host_returns = {}
         self._host_return_tokens = 0
@@ -1132,8 +1507,9 @@ class UnifiedRadixCache(BasePrefixCache):
                 ready = bool(readiness.item())
             if ready:
                 servicer.mirror_cache_epoch = lambda: self.host_return_epoch
-                self.pear_input_host_mirror = PearInputHostMirror(self)
-                logger.info("PEAR_INPUT_HOST_MIRROR_SETUP ready=1")
+                jobs = envs.SGLANG_PEAR_INPUT_HOST_MIRROR_JOBS.get()
+                self.pear_input_host_mirror = PearInputHostMirror(self, max_jobs=jobs)
+                logger.info("PEAR_INPUT_HOST_MIRROR_SETUP ready=1 jobs=%d", jobs)
             else:
                 logger.warning("PEAR_INPUT_HOST_MIRROR_SETUP ready=0 (unsupported host pools or backend)")
         self._tp_digest_mode_cached = None
@@ -2084,6 +2460,10 @@ class UnifiedRadixCache(BasePrefixCache):
             mode,
             gathered,
         )
+        trace = getattr(self, "_pf_trace", None)
+        if trace is not None and not getattr(trace, "struct_dumped", False):
+            trace.struct_dumped = True
+            trace.dump(f"structural digest diverged at {where}", last=4000)
         if mode == "assert" and assert_grade:
             raise RuntimeError(
                 f"HiCache TP structural digest diverged across TP ranks at {where}"
@@ -2155,7 +2535,12 @@ class UnifiedRadixCache(BasePrefixCache):
         self.enable_storage = False
         self.prefetch_loaded_tokens_by_reqid: dict[CacheRequestHandle, int] = {}
         self.prefetch_loaded_storage_start_by_reqid: dict[CacheRequestHandle, int] = {}
-        self.ongoing_prefetch: dict[CacheRequestHandle, _OngoingPrefetch] = {}
+        trace = getattr(self, "_pf_trace", None)
+        if trace is None and envs.SGLANG_DEBUG_PREFETCH_DIVERGENCE.get():
+            trace = self._pf_trace = _PrefetchTrace()
+        self.ongoing_prefetch: dict[CacheRequestHandle, _OngoingPrefetch] = (
+            _TracedPrefetchDict(trace) if trace is not None else {}
+        )
         self._storage_prefetch_wait: dict[CacheRequestHandle, _StoragePrefetchWait] = {}
         # Rank-agreed L3-hit tokens not yet resolved as usable or unfulfilled.
         # Cache-mode entries survive L3->L2 until H2D succeeds or admission
@@ -2163,7 +2548,9 @@ class UnifiedRadixCache(BasePrefixCache):
         self._storage_prefetch_hit_remaining_by_reqid: dict[
             CacheRequestHandle, int
         ] = {}
-        self.storage_prefetch_retries = StoragePrefetchRetries()
+        self.storage_prefetch_retries = (
+            _TracedRetries(trace) if trace is not None else StoragePrefetchRetries()
+        )
         self.ongoing_backup: dict[int, tuple[NodeId, DecLockRefParams]] = {}
         if self.buffer_pipeline is not None:
             self.buffer_pipeline.reset()
@@ -3569,6 +3956,20 @@ class UnifiedRadixCache(BasePrefixCache):
             )
         else:
             result = self.tree_core.drive_host_eviction(component_type, target)
+        trace = getattr(self, "_pf_trace", None)
+        if trace is not None:
+            nodes = [
+                getattr(a, "node_id", None)
+                for a in result.cache_actions
+                if getattr(a, "node_id", None) is not None
+            ]
+            trace.note(
+                "evict_host",
+                str(component_type),
+                f"need={num_tokens} target={target} "
+                f"freed={dict(result.tracker)} nodes={nodes[:24]} "
+                f"avail={self.cache_controller.mem_pool_host.available_size()}",
+            )
         self._apply_eviction_result(result)
         if result.duplicate_reclaimed_tokens and self.metrics_collector is not None:
             self.metrics_collector.increment_host_duplicate_reclaimed_tokens(
@@ -3859,6 +4260,14 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
             finally:
                 self.tree_core.end_backup_guard(guard)
+            trace = getattr(self, "_pf_trace", None)
+            if trace is not None:
+                trace.note(
+                    "backup",
+                    node_id,
+                    f"tok={len(device_value)} ok={int(host_indices is not None)} "
+                    f"avail={self.cache_controller.mem_pool_host.available_size()}",
+                )
             if host_indices is None:
                 if self.metrics_collector is not None:
                     self.metrics_collector.increment_backup_failed(
@@ -3947,6 +4356,13 @@ class UnifiedRadixCache(BasePrefixCache):
             if host_avail < kv_tokens:
                 needed = kv_tokens - host_avail
                 if self.evict_host(needed) < needed:
+                    trace = getattr(self, "_pf_trace", None)
+                    if trace is not None:
+                        trace.note(
+                            "backup_skip",
+                            node_id,
+                            f"tokens={kv_tokens} avail={host_avail}",
+                        )
                     return None
         aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
         aux_xfers.extend(sidecar_xfers)
@@ -4063,6 +4479,9 @@ class UnifiedRadixCache(BasePrefixCache):
         lock_node_id, lock_params, publish_node_ids = self.ongoing_write_through.pop(
             ack_id
         )
+        trace = getattr(self, "_pf_trace", None)
+        if trace is not None:
+            trace.note("wt_ack", ack_id, f"nodes={list(publish_node_ids)[:8]}")
         self.tree_core.finish_write_through(publish_node_ids, ack_id)
         self._host_returns_dirty = True
         if lock_params is not None:
@@ -4455,12 +4874,17 @@ class UnifiedRadixCache(BasePrefixCache):
             return
 
         req_id = request.rid
+        trace = getattr(self, "_pf_trace", None)
         self.storage_prefetch_retries.cancel(req_id)
         wait = self._storage_prefetch_wait.get(request)
         if wait is not None and wait.expired:
+            if trace is not None:
+                trace.note("pfs_skip", req_id, "wait_expired")
             return
         submission = self.cache_controller.get_prefetch_submission(req_id)
         if submission is not None:
+            if trace is not None:
+                trace.note("pfs_skip", req_id, "pp_submission")
             return submission.decision
 
         buffer_mode = self.host_memory_mode == "buffer_only"
@@ -4468,6 +4892,8 @@ class UnifiedRadixCache(BasePrefixCache):
             self.buffer_pipeline is not None
             and self.buffer_pipeline.has_staged(request)
         ):
+            if trace is not None:
+                trace.note("pfs_skip", req_id, "already_live")
             return
         # Prefix-covered writes justify extending a known hit to the left,
         # never beyond its confirmed right endpoint (including the SWA window).
@@ -4514,12 +4940,39 @@ class UnifiedRadixCache(BasePrefixCache):
             # No lookup was issued, so no retry is armed: polling here would
             # spend the re-issue budget the admission-time device-hit-loss
             # re-query needs once the device match evicts while queued.
+            if trace is not None:
+                trace.note("pfs_skip", req_id, f"too_short len={prefetch_length}")
             return
         if not buffer_mode and self.cache_controller.prefetch_rate_limited():
             stats["declined_rate_limited"] += 1
+            if trace is not None:
+                cc = self.cache_controller
+                trace.note(
+                    "pfs_skip",
+                    req_id,
+                    f"rate_limited occupied={cc.prefetch_tokens_occupied} "
+                    f"limit={cc.prefetch_capacity_limit} len={prefetch_length}",
+                )
             # Paced: the limiter clears as transfers finish, not on the next pass.
             self.storage_prefetch_retries.poll_miss(req_id, storage_hit_end)
             return
+        if (
+            self._queued_kv_protect_on()
+            and not pear_input_full_only
+            and kv_session_registration is None
+        ):
+            # SGLANG_QUEUED_KV_PROTECT: no LOOKUP (no owner pins) until the
+            # host has room for the span next to the locked queued KV.
+            if not self.host_space_ok(prefetch_length):
+                if req_id not in self.storage_space_waits:
+                    self._wait_for_host_space(req_id, storage_hit_end, 0)
+                if trace is not None:
+                    trace.note("pfs_skip", req_id, f"host_space len={prefetch_length}")
+                return
+            self._end_host_space_wait(req_id)
+        # A new pull replaces the request's re-pull mark and landed end.
+        self._repull_pending.discard(req_id)
+        self.prefetch_landed_end_by_reqid.pop(request, None)
 
         # Buffer mode holds no tree state during the fetch: buffers are
         # operation-owned, so the anchor needs no pin.
@@ -4583,8 +5036,14 @@ class UnifiedRadixCache(BasePrefixCache):
             kv_pull_hint=kv_pull_hint,
         )
         operation = submission.operation
+        if operation is not None:
+            # SGLANG_REPULL_BY_COST applies to queued requests' own pulls only
+            # (not to D's input mirror or a proactive host return).
+            operation.no_repull = pear_input_full_only or kv_session_registration is not None
         if operation is None:
             assert submission.decision is not None
+            if trace is not None:
+                trace.note("pfs_skip", req_id, "no_operation")
             self.cache_controller.append_host_mem_release(extra_pools=aux_xfers or None)
             return submission.decision
 
@@ -4608,8 +5067,17 @@ class UnifiedRadixCache(BasePrefixCache):
         operation.stats_requested_tokens = prefetch_length
         operation.storage_start = storage_start
         if submission.decision is not None:
+            if trace is not None:
+                trace.note("pfs_skip", req_id, "decision")
             return submission.decision
 
+        if trace is not None:
+            trace.note(
+                "pfs_issue",
+                req_id,
+                f"len={prefetch_length} start={storage_start} "
+                f"occupied={self.cache_controller.prefetch_tokens_occupied}",
+            )
         self.ongoing_prefetch[request] = _OngoingPrefetch(
             last_host_node_id,
             prefetch_key,
@@ -4731,11 +5199,124 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
                 for operation in operations
             ]
-        verdicts = torch.tensor(expired, dtype=torch.int, device="cpu")
+        # SGLANG_PREFETCH_NO_TIMEOUT_AFTER_READS: a second slot per operation,
+        # 1 while this rank's IO thread has not finished its reads. MAX gives
+        # "some rank still reading"; a budget that ran out on every rank's
+        # reads finished does not expire (its acknowledgements are pending).
+        after_reads = envs.SGLANG_PREFETCH_NO_TIMEOUT_AFTER_READS.get()
+        reading = (
+            [int(not getattr(operation, "io_reads_done", False)) for operation in operations]
+            if after_reads
+            else []
+        )
+        verdicts = torch.tensor(expired + reading, dtype=torch.int, device="cpu")
         self._all_reduce(verdicts, torch.distributed.ReduceOp.MAX)
-        for operation, verdict in zip(operations, verdicts.tolist()):
+        values = verdicts.tolist()
+        n = len(operations)
+        for i, operation in enumerate(operations):
+            verdict = values[i]
+            if (
+                verdict
+                and after_reads
+                and not operation.deadline_expired
+                and not values[n + i]
+            ):
+                self._count_prefetch_outcome("timeout_spared_reads_done")
+                continue
             if verdict:
                 operation.deadline_expired = True
+
+    def _trace_mamba_host_pool(self, trace: _PrefetchTrace) -> None:
+        """SGLANG_DEBUG_PREFETCH_DIVERGENCE: record every alloc and free of the Mamba host
+        pool (count, result, thread, availability after) with its calling frames."""
+        trace.pools_wrapped = True
+        group = getattr(self, "host_pool_group", None)
+        if group is None:
+            return
+        try:
+            pool = group.get_entry(PoolName.MAMBA).host_pool
+        except Exception:
+            return
+        orig_alloc, orig_free = pool.alloc, pool.free
+
+        def traced_alloc(need_size, *args, **kwargs):
+            result = orig_alloc(need_size, *args, **kwargs)
+            trace.note(
+                "mamba_alloc",
+                threading.current_thread().name,
+                f"need={need_size} got={0 if result is None else len(result)} "
+                f"avail={pool.available_size()}",
+            )
+            return result
+
+        def traced_free(indices, *args, **kwargs):
+            result = orig_free(indices, *args, **kwargs)
+            trace.note(
+                "mamba_free",
+                threading.current_thread().name,
+                f"n={len(indices)} avail={pool.available_size()}",
+            )
+            return result
+
+        pool.alloc, pool.free = traced_alloc, traced_free
+
+    def _check_prefetch_sets_before_vote(self, trace: _PrefetchTrace) -> None:
+        """SGLANG_DEBUG_PREFETCH_DIVERGENCE: every rank runs this before the
+        deadline vote whatever its live set holds. One MIN all-reduce compares
+        the live set (count, CRC of the keys in insertion order), the occupancy
+        counter and the retry state. A live-set mismatch logs the records and
+        raises; any other mismatch logs them once."""
+        cc = self.cache_controller
+        keys = [str(getattr(k, "rid", k)) for k in self.ongoing_prefetch]
+        retries = self.storage_prefetch_retries
+        pending = sorted(getattr(retries, "_pending", {}))
+        values = [
+            len(keys),
+            zlib.crc32("\0".join(keys).encode()) & 0x3FFFFFFF,
+            int(cc.prefetch_tokens_occupied) & 0x3FFFFFFF,
+            len(pending),
+            int(getattr(retries, "_step", 0)) & 0x3FFFFFFF,
+            len(self.ongoing_write_through),
+        ]
+        if self.host_pool_group is not None:
+            for entry in self.host_pool_group.allocator_entries():
+                values.append(
+                    int(self.host_pool_group.available_size(pool=entry.name)) & 0x3FFFFFFF
+                )
+        vec = torch.tensor(values + [-v for v in values], dtype=torch.int, device="cpu")
+        self._all_reduce(vec, torch.distributed.ReduceOp.MIN)
+        mins = vec[: len(values)].tolist()
+        maxs = [-v for v in vec[len(values) :].tolist()]
+        if mins[:2] != maxs[:2]:
+            logger.error(
+                "PREFETCH_DIVERGENCE tick=%d live=%d keys=%s occupied=%d "
+                "retries=%s retry_step=%s mins=%s maxs=%s",
+                trace.tick,
+                len(keys),
+                keys,
+                cc.prefetch_tokens_occupied,
+                pending,
+                getattr(retries, "_step", None),
+                mins,
+                maxs,
+            )
+            trace.dump("live set differs before the deadline vote", last=3000)
+            raise RuntimeError(
+                "TP ranks' live storage-prefetch sets differ before the deadline vote"
+            )
+        if mins != maxs and not trace.warned:
+            trace.warned = True
+            logger.error(
+                "PREFETCH_STATE_DIVERGENCE tick=%d fields=live,crc,occupied,"
+                "retries,retry_step,write_through,host_avail_per_pool... "
+                "mins=%s maxs=%s local=%s retries=%s",
+                trace.tick,
+                mins,
+                maxs,
+                values,
+                pending,
+            )
+            trace.dump("prefetch state differs before the deadline vote", last=1500)
 
     def _prefetch_vote_on(self) -> bool:
         return (
@@ -4838,10 +5419,29 @@ class UnifiedRadixCache(BasePrefixCache):
         ):
             return self._check_pp_prefetch_progress(request)
 
+        if request.rid in self.storage_space_waits:
+            # SGLANG_QUEUED_KV_PROTECT: its pull waits for host room.
+            return False
+        if request.rid in self._repull_pending and request not in self.ongoing_prefetch:
+            if request.rid in self.storage_prefetch_retries._pending:
+                # SGLANG_REPULL_BY_COST: its pull is issued again next pass.
+                return False
+            # The re-pull was not issued (re-issue budget spent): prefill.
+            self._repull_pending.discard(request.rid)
+
         if request not in self.ongoing_prefetch:
             return True
 
         operation = self.ongoing_prefetch[request].operation
+        trace = getattr(self, "_pf_trace", None)
+        if trace is not None:
+            trace.note(
+                "poll",
+                request,
+                f"term={int(operation.is_terminated())} "
+                f"exp={int(operation.deadline_expired)} "
+                f"host={int(operation.host_indices is not None)}",
+            )
 
         was_terminated = operation.is_terminated()
         if not was_terminated:
@@ -4867,8 +5467,14 @@ class UnifiedRadixCache(BasePrefixCache):
             else:
                 self.storage_prefetch_retries.poll_miss(request.rid)
             self.revoke_pending_prefetch(request)
+            if operation.deadline_expired and self._maybe_schedule_repull(
+                request, operation, "deadline"
+            ):
+                return False
         else:
             self._handle_prefetch_result(operation)
+            if request.rid in self._repull_pending:
+                return False
         return True
 
     def _note_early_stop(self, operation, was_terminated: bool) -> None:
@@ -5018,6 +5624,16 @@ class UnifiedRadixCache(BasePrefixCache):
             hash_value[: completed_tokens // self.page_size],
         )
 
+        trace = getattr(self, "_pf_trace", None)
+        if trace is not None:
+            trace.note(
+                "insert_host",
+                request,
+                f"completed={completed_tokens} anchor={last_host_node_id} "
+                f"prefix={insert_result.prefix_len} "
+                f"dropped={int(bool(insert_result.host_insert_dropped))} "
+                f"node={insert_result.inserted_host_node}",
+            )
         # Apply the host-insert walk's actions before the transfer commit.
         self._apply_cache_actions(insert_result.cache_actions)
 
@@ -5069,6 +5685,10 @@ class UnifiedRadixCache(BasePrefixCache):
                 # (the old min_completed_tokens reduction is gone).
                 self._peer_push_prefetch_commit(insert_result)
             loaded_from_storage = completed_tokens - insert_result.prefix_len
+            # SGLANG_REPULL_BY_COST: admission checks that its match still reaches it.
+            self.prefetch_landed_end_by_reqid[request] = (
+                operation.storage_start + completed_tokens
+            )
             # Cache mode has only completed L3 -> L2 here. Keep the usable
             # storage span unresolved until admission proves that L2 -> L1
             # load-back actually materialized it for this request.
@@ -5204,6 +5824,7 @@ class UnifiedRadixCache(BasePrefixCache):
             )
             self.prefetch_loaded_tokens_by_reqid[request] = 0
             self.prefetch_loaded_storage_start_by_reqid.pop(request, None)
+            self._maybe_schedule_repull(request, operation, reason)
             logger.warning(
                 "HiCache hybrid prefetch discarded req=%s reason=%s completed=%d "
                 "requested=%d kv_beliefs_kept_pages=%s aux_pool_hit_pages=%s "
@@ -5312,6 +5933,7 @@ class UnifiedRadixCache(BasePrefixCache):
         host allocation is transport staging rather than a resident L2 hit.
         """
         self._storage_prefetch_wait.pop(request, None)
+        self._forget_pull_state(request)
         if self.host_memory_mode == "cache":
             self._finish_storage_prefetch(request, fulfilled_tokens, reason)
 
@@ -5357,6 +5979,7 @@ class UnifiedRadixCache(BasePrefixCache):
         self.prefetch_loaded_tokens_by_reqid.pop(request, None)
         self.prefetch_loaded_storage_start_by_reqid.pop(request, None)
         self.storage_prefetch_retries.cancel(rid)
+        self._forget_pull_state(request)
         if (
             self.buffer_pipeline is not None
             and self.cache_controller.pp_prefetch_command_group is not None
@@ -5636,10 +6259,19 @@ class UnifiedRadixCache(BasePrefixCache):
         ready = torch.tensor(int(eligible), dtype=torch.int)
         self._all_reduce(ready, torch.distributed.ReduceOp.MIN)
 
-        def revoke():
+        def revoke(space: bool = False):
             if current:
-                # Upstream's paced storage retry replaces the missed-rid marker.
-                self.storage_prefetch_retries.poll_miss(req_id)
+                if space and self._queued_kv_protect_on():
+                    # No host room next to the protected KV: the request waits
+                    # for room instead of recomputing (the lease is returned now).
+                    self._wait_for_host_space(
+                        req_id,
+                        operation.storage_start + operation.storage_hit_count,
+                        self._SPACE_RETRY_PASSES,
+                    )
+                else:
+                    # Upstream's paced storage retry replaces the missed-rid marker.
+                    self.storage_prefetch_retries.poll_miss(req_id)
                 self.revoke_pending_prefetch(request)
             else:
                 cc.terminate_prefetch(operation)
@@ -5698,7 +6330,7 @@ class UnifiedRadixCache(BasePrefixCache):
             self._all_reduce(ready, torch.distributed.ReduceOp.MIN)
             if ready.item() == 0:
                 release(host_indices)
-                revoke()
+                revoke(space=True)
                 return
         # The recurrent-state pool of a hybrid model (one slot per fetch) is
         # staged next to the KV pages, as on the inexact hit path; its transfer
@@ -5739,13 +6371,13 @@ class UnifiedRadixCache(BasePrefixCache):
                         )
                     transfer.host_indices = None
                 release(host_indices)
-                revoke()
+                revoke(space=True)
                 return
         operation.host_indices = host_indices
         self.ongoing_prefetch[request] = info._replace(host_indices=host_indices)
         if buffer_mode:
             cc.prefetch_tokens_occupied += alloc_len
-        cc.prefetch_buffer.put(operation)
+        cc.enqueue_prefetch_io(operation)
 
     def _drain_storage_control_queues_impl(
         self,
@@ -5755,6 +6387,7 @@ class UnifiedRadixCache(BasePrefixCache):
         n_release: Optional[int],
         extra_release_counts: Optional[dict[PoolName, int]],
         log_metrics: bool,
+        n_ack_prefetch_small: Optional[int] = 0,
     ) -> None:
         cc = self.cache_controller
 
@@ -5913,7 +6546,7 @@ class UnifiedRadixCache(BasePrefixCache):
             operation.hash_value = operation.hash_value[: alloc_len // self.page_size]
             operation.host_indices = host_indices
             self.ongoing_prefetch[request] = info._replace(host_indices=host_indices)
-            cc.prefetch_buffer.put(operation)
+            cc.enqueue_prefetch_io(operation)
             return True
 
         def _drain_and_alloc_storage_hit():
@@ -5991,7 +6624,14 @@ class UnifiedRadixCache(BasePrefixCache):
                     self.buffer_pipeline.pending_hit_allocs.append(operation)
 
         def _drain_ack_prefetch():
-            for ack in _drain_queue(cc.ack_prefetch_queue, n_ack_prefetch):
+            # The small-prefetch lane's acknowledgements follow the main lane's
+            # (each lane's count is agreed across ranks on its own).
+            acks = _drain_queue(cc.ack_prefetch_queue, n_ack_prefetch)
+            if n_ack_prefetch_small != 0 and cc.ack_prefetch_queue_small is not None:
+                acks = itertools.chain(
+                    acks, _drain_queue(cc.ack_prefetch_queue_small, n_ack_prefetch_small)
+                )
+            for ack in acks:
                 operation = ack.operation
                 info = self.ongoing_prefetch.get(operation.handle)
                 is_current = info is not None and info.operation is operation
@@ -6092,6 +6732,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 extra_release_queues[pool_name].qsize()
                 for pool_name in extra_pool_names
             ],
+            *self._small_lane_qsizes(),
         ]
         qsizes = torch.tensor(
             local_qsize_list,
@@ -6111,7 +6752,26 @@ class UnifiedRadixCache(BasePrefixCache):
             n_release=n_release,
             extra_release_counts=extra_release_counts,
             log_metrics=True,
+            n_ack_prefetch_small=self._small_lane_count(qsize_list, extra_pool_names),
         )
+
+    def _small_lane_on(self) -> bool:
+        """SGLANG_PREFETCH_SMALL_LANE_PAGES (configuration: the same on every rank)."""
+        cc = self.cache_controller
+        return cc is not None and getattr(cc, "small_lane_pages", 0) > 0
+
+    def _small_lane_qsizes(self) -> tuple:
+        """The small-prefetch lane's acknowledgement queue size, appended after
+        the extra release queues of a storage queue-size vector (or nothing)."""
+        if not self._small_lane_on():
+            return ()
+        return (self.cache_controller.ack_prefetch_queue_small.qsize(),)
+
+    def _small_lane_count(self, counts, extra_pool_names) -> int:
+        """The small lane's agreed acknowledgement count in a storage vector."""
+        if not self._small_lane_on():
+            return 0
+        return int(counts[4 + len(extra_pool_names)])
 
     def drain_storage_control_queues_local(self) -> None:
         """Drain the storage control queues without cross-rank synchronization.
@@ -6193,7 +6853,7 @@ class UnifiedRadixCache(BasePrefixCache):
             "load_back": len(self.ongoing_load_back),
             "prefetch": len(self.ongoing_prefetch),
             "host_return": len(getattr(self, "_host_returns", {})),
-            "pear_input_host_mirror": int(getattr(getattr(self, "pear_input_host_mirror", None), "job", None) is not None),
+            "pear_input_host_mirror": len(getattr(getattr(self, "pear_input_host_mirror", None), "jobs", ())),
             "host_return_import": len(getattr(self, "_host_return_imports", {})),
             "peer_events": int(self._peer_control_pending()),
             "backup": len(self.ongoing_backup),
@@ -6299,7 +6959,9 @@ class UnifiedRadixCache(BasePrefixCache):
             # received tensor back in place, so all ranks must build the same
             # length or PP1+ would recv into a mismatched buffer.
             storage_queue_sizes = (
-                (0,) * (4 + len(extra_pool_names)) if self.enable_storage else ()
+                (0,) * (4 + len(extra_pool_names) + len(self._small_lane_qsizes()))
+                if self.enable_storage
+                else ()
             )
         else:
             write_acks = self._count_ready_acks(cc.ack_write_queue)
@@ -6311,6 +6973,7 @@ class UnifiedRadixCache(BasePrefixCache):
                     cc.ack_backup_queue.qsize(),
                     cc.host_mem_release_queue.qsize(),
                     *(extra_release_queues[name].qsize() for name in extra_pool_names),
+                    *self._small_lane_qsizes(),
                 )
                 if self.enable_storage
                 else ()
@@ -6329,6 +6992,8 @@ class UnifiedRadixCache(BasePrefixCache):
         bd = backfill.lockstep_digest() if backfill is not None else None
         # Idle-sync skip: -(ops in flight here) MIN-reduces to -(max over ranks).
         track_idle = getattr(self, "_idle_sync_enabled", False)
+        # Dynamic peer pin reserve: -(proposal) MIN-reduces to -(max over ranks).
+        reserve_seq, reserve_fields = self._propose_peer_reserve()
         ready_counts = torch.tensor(
             [
                 write_acks,
@@ -6358,6 +7023,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 -sd,
                 *([bd, -bd] if bd is not None else []),
                 *([-self._local_hicache_inflight()] if track_idle else []),
+                *reserve_fields,
             ],
             dtype=torch.int64,
             device="cpu",
@@ -6368,6 +7034,10 @@ class UnifiedRadixCache(BasePrefixCache):
             self._all_reduce(ready_counts, torch.distributed.ReduceOp.MIN)
 
         count_values = list(map(int, ready_counts.tolist()))
+        if reserve_fields:
+            reserve_values = count_values[-len(reserve_fields) :]
+            del count_values[-len(reserve_fields) :]
+            self._install_peer_reserve(reserve_seq, reserve_values)
         if track_idle:
             # Every rank's in-flight count was 0 before this sync: the TP
             # source may skip the next steps (wants_step_sync).
@@ -6648,7 +7318,7 @@ class UnifiedRadixCache(BasePrefixCache):
             + len(getattr(cc, "load_queue", ()))
             + len(self.ongoing_write_through)
             + len(self.ongoing_load_back)
-            + int(getattr(getattr(self, "pear_input_host_mirror", None), "job", None) is not None)
+            + len(getattr(getattr(self, "pear_input_host_mirror", None), "jobs", ()))
             + len(getattr(self, "_host_returns", {}))
             + len(getattr(self, "_host_return_imports", {}))
             + int(self._peer_control_pending())
@@ -6661,6 +7331,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 cc.ack_backup_queue,
                 cc.host_mem_release_queue,
                 *getattr(cc, "extra_host_mem_release_queues", {}).values(),
+                getattr(cc, "ack_prefetch_queue_small", None),
             ]
             n += sum(q.qsize() for q in queues if q is not None)
         if self.swa_backfill is not None:
@@ -6705,6 +7376,11 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def check_hicache_events(self) -> None:
         """Called per scheduler step to poll async HiCache events."""
+        trace = getattr(self, "_pf_trace", None)
+        if trace is not None:
+            trace.tick += 1
+            if not getattr(trace, "pools_wrapped", False):
+                self._trace_mamba_host_pool(trace)
         if self.linker is not None:
             finish_counts = torch.tensor(
                 [self.linker.num_completed_offloads()],
@@ -6790,10 +7466,15 @@ class UnifiedRadixCache(BasePrefixCache):
                     n_release=n_release,
                     extra_release_counts=extra_release_counts,
                     log_metrics=True,
+                    n_ack_prefetch_small=self._small_lane_count(
+                        storage_queue_sizes, extra_pool_names
+                    ),
                 )
         if self.enable_storage and not skip_sync:
             # After the drain: a prefetch it retired is not voted on. A skipped
             # step skips on every rank alike; the vote waits for the next sync.
+            if trace is not None:
+                self._check_prefetch_sets_before_vote(trace)
             self._vote_prefetch_deadlines()
         if self._swa_window:
             if self.swa_backfill is not None and not skip_sync and not pipelined:
@@ -6961,6 +7642,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 cc.ack_backup_queue,
                 cc.host_mem_release_queue,
                 *(extra[name] for name in extra_pool_names),
+                *((cc.ack_prefetch_queue_small,) if self._small_lane_on() else ()),
             )
         exporter = getattr(self, "gpu_export_manager", None)
         digest = self._prefetch_live_digest(self._step_sync_digest())
@@ -6974,12 +7656,14 @@ class UnifiedRadixCache(BasePrefixCache):
             )
             if backfill.pending_count() > self._pipelined_sync_slots:
                 self.pipelined_sync_stats["backfill_overflow"] += 1
+        reserve_seq, reserve_fields = self._propose_peer_reserve()
         layout = PipelinedSyncLayout(
             num_storage=len(storage_queues),
             has_export=exporter is not None,
             has_peer=getattr(self, "_peer_kv_tp_participant", False),
             track_idle=track_idle,
             backfill_fields=len(backfill_fields),
+            reserve_fields=len(reserve_fields),
         )
         fields = [
             len(write_acks),
@@ -7002,6 +7686,7 @@ class UnifiedRadixCache(BasePrefixCache):
             -sd,
             *([-self._local_hicache_inflight()] if track_idle else []),
             *backfill_fields,
+            *reserve_fields,
         ]
         vec = torch.tensor(fields, dtype=torch.int64, device="cpu")
         assert vec.numel() == layout.size, (vec.numel(), layout)
@@ -7015,6 +7700,7 @@ class UnifiedRadixCache(BasePrefixCache):
             storage_queues=storage_queues,
             extra_pool_names=extra_pool_names,
             backfill=backfill_snapshot,
+            reserve_seq=reserve_seq,
         )
 
     def _apply_pipelined_sync(self, pending: PendingStepSync) -> None:
@@ -7024,6 +7710,13 @@ class UnifiedRadixCache(BasePrefixCache):
         t0 = time.perf_counter()
         values = pending.wait()
         self._note_pipelined_sync_wait(time.perf_counter() - t0)
+        if pending.layout.reserve_fields:
+            # Independent of the storage queues: installed even when the
+            # snapshot is dropped below (every rank waited on the same reduce).
+            r = pending.layout.reserve
+            self._install_peer_reserve(
+                pending.reserve_seq, values[r : r + pending.layout.reserve_fields]
+            )
         if pending.generation != self._pipelined_sync_generation:
             # A storage queue was drained or replaced since the snapshot.
             self._idle_sync_all_idle = False
@@ -7067,7 +7760,10 @@ class UnifiedRadixCache(BasePrefixCache):
                 values[layout.STORAGE : layout.STORAGE + layout.num_storage],
             )
         if backfill is not None:
-            backfill.apply_lockstep_rows(pending.backfill, values[layout.backfill :])
+            backfill.apply_lockstep_rows(
+                pending.backfill,
+                values[layout.backfill : layout.backfill + layout.backfill_fields],
+            )
         self.pipelined_sync_stats["applied"] += 1
 
     def _apply_pipelined_storage(self, pending: PendingStepSync, counts) -> None:
@@ -7079,6 +7775,7 @@ class UnifiedRadixCache(BasePrefixCache):
             cc.ack_backup_queue,
             cc.host_mem_release_queue,
             *(extra.get(name) for name in pending.extra_pool_names),
+            *((cc.ack_prefetch_queue_small,) if self._small_lane_on() else ()),
         )
         counts = list(counts)
         for i, (then, now) in enumerate(zip(pending.storage_queues, current)):
@@ -7106,6 +7803,7 @@ class UnifiedRadixCache(BasePrefixCache):
             n_release=n_release,
             extra_release_counts=dict(zip(pending.extra_pool_names, counts[4:])),
             log_metrics=True,
+            n_ack_prefetch_small=self._small_lane_count(counts, pending.extra_pool_names),
         )
 
     def _note_pipelined_sync_wait(self, waited_s: float) -> None:

@@ -42,7 +42,7 @@ Deployment:
         "class_name": "PeerKVBackend",
         "interface_v1": 1,              # required: zero-copy get/set surface
         "trace_dir": "/results/trace",  # optional per-fetch JSONL spans
-        "lookup_timeout_ms": 1000,      # optional
+        "lookup_timeout_ms": 2000,      # optional
         "lease_ttl_ms": 30000,          # optional
         "ib_device": null,              # optional NIC override
         "mc_slice_timeout_s": 10,       # optional, exported as MC_SLICE_TIMEOUT
@@ -377,7 +377,9 @@ class PeerKVBackend(HiCacheStorage):
         self.supports_complete_endpoints = storage_config.pp_size == 1
         self._storage_config = storage_config
         self._rank = storage_config.tp_rank
-        self._lookup_timeout_ms = int(cfg.get("lookup_timeout_ms", 1000))
+        # 2 s covers three TCP retransmissions (about 0.2, 0.6 and 1.4 s) on an
+        # established connection.
+        self._lookup_timeout_ms = int(cfg.get("lookup_timeout_ms", 2000))
         # F5 (SGLANG_PEER_KV_LOOKUP_DEADLINE): a LOOKUP carries its reply
         # deadline, so the owner does not grant (and pin until the TTL) after
         # this reader gave up.
@@ -640,6 +642,13 @@ class PeerKVBackend(HiCacheStorage):
         if sock is None:
             sock = self._zmq_ctx.socket(zmq.REQ)
             sock.setsockopt(zmq.LINGER, 0)
+            # A request that timed out leaves the socket usable: REQ_RELAXED lets
+            # the next request go out on the same TCP connection, and REQ_CORRELATE
+            # discards the late reply by its request id. Rebuilding the socket
+            # instead would cost a new TCP handshake, whose lost SYN is resent only
+            # after 1 s.
+            sock.setsockopt(zmq.REQ_RELAXED, 1)
+            sock.setsockopt(zmq.REQ_CORRELATE, 1)
             sock.connect(f"tcp://{addr}")
             self._sockets[addr] = sock
         return sock
@@ -651,7 +660,14 @@ class PeerKVBackend(HiCacheStorage):
         msg: dict,
         timeout_ms: int,
         deadline_field: Optional[str] = None,
+        wait_reply: bool = True,
     ) -> Optional[dict]:
+        """Send ``msg`` to the owner at ``addr`` and return its decoded reply.
+
+        Returns None on a timeout, on a socket error, or without ``wait_reply``
+        (the message is queued on the connection and its reply is discarded).
+        A timeout keeps the socket and its connection; an error rebuilds them.
+        """
         lock = self._socket_locks.setdefault(addr, threading.Lock())
         with lock:
             sock = self._socket_for(addr)
@@ -661,18 +677,32 @@ class PeerKVBackend(HiCacheStorage):
                     # poll below starts at the send, after the socket lock).
                     msg[deadline_field] = time.time() + timeout_ms / 1e3
                 sock.send(_msgpack_encoder.encode(msg))
-                if sock.poll(timeout_ms, zmq.POLLIN) == 0:
-                    # REQ socket is now stuck mid-state; drop and rebuild.
-                    sock.close(linger=0)
-                    self._sockets.pop(addr, None)
-                    logger.warning("peer_kv: RPC timeout to %s (%s)", addr, msg["op"])
+                if not wait_reply:
                     return None
-                return _msgpack_decoder.decode(sock.recv())
+                deadline = time.monotonic() + timeout_ms / 1e3
+                while True:
+                    remaining_ms = int((deadline - time.monotonic()) * 1e3)
+                    if remaining_ms <= 0 or sock.poll(remaining_ms, zmq.POLLIN) == 0:
+                        logger.warning("peer_kv: RPC timeout to %s (%s)", addr, msg["op"])
+                        return None
+                    try:
+                        raw = sock.recv(zmq.NOBLOCK)
+                    except zmq.Again:
+                        # Only late replies to earlier requests were queued;
+                        # REQ_CORRELATE dropped them.
+                        continue
+                    return _msgpack_decoder.decode(raw)
             except Exception:
                 sock.close(linger=0)
                 self._sockets.pop(addr, None)
                 logger.warning("peer_kv: RPC to %s failed", addr, exc_info=True)
                 return None
+
+    # A lookup refused because the owner rank's pin reserve is full is sent
+    # again every _RESERVE_RETRY_INTERVAL_S for up to _RESERVE_RETRY_S.
+    _RESERVE_REFUSALS = frozenset(("kv_reserve", "mamba_reserve"))
+    _RESERVE_RETRY_S = 1.0
+    _RESERVE_RETRY_INTERVAL_S = 0.1
 
     def _lookup(
         self,
@@ -699,16 +729,29 @@ class PeerKVBackend(HiCacheStorage):
         if require_full_swa_prefix:
             message["require_full_swa_prefix"] = True
         started = time.monotonic()
-        reply = self._rpc(
-            addr=addr,
-            msg=message,
-            timeout_ms=self._lookup_timeout_ms,
-            **(
-                {"deadline_field": "deadline_unix_s"}
-                if getattr(self, "_lookup_deadline", False)
-                else {}
-            ),
-        )
+        retry_until = started + self._RESERVE_RETRY_S
+        while True:
+            reply = self._rpc(
+                addr=addr,
+                msg=message,
+                timeout_ms=self._lookup_timeout_ms,
+                **(
+                    {"deadline_field": "deadline_unix_s"}
+                    if getattr(self, "_lookup_deadline", False)
+                    else {}
+                ),
+            )
+            if (
+                reply is None
+                or not reply.get("ok")
+                or reply.get("num_pages")
+                or reply.get("refused_reason") not in self._RESERVE_REFUSALS
+                or time.monotonic() + self._RESERVE_RETRY_INTERVAL_S > retry_until
+            ):
+                break
+            # The owner rank's pin reserve is full; its leases are released
+            # within seconds, so ask again instead of recomputing the prefix.
+            time.sleep(self._RESERVE_RETRY_INTERVAL_S)
         if reply is None:
             return None
         if not reply.get("ok"):
@@ -769,6 +812,7 @@ class PeerKVBackend(HiCacheStorage):
                 addr=reply["_servicer_addr"],
                 msg={"op": "release", "lease_id": reply["lease_id"]},
                 timeout_ms=self._release_timeout_ms,
+                wait_reply=False,
             )
             return None
         lease = _PeerLease(
@@ -886,10 +930,13 @@ class PeerKVBackend(HiCacheStorage):
         elif complete:
             msg["complete"] = True
             msg["pages"] = int(lease.usable_pages)
+        # Nothing here reads the reply. Waiting for it only turned a TCP
+        # retransmission (about 210 ms) into a timeout.
         self._rpc(
             addr=lease.servicer_addr,
             msg=msg,
             timeout_ms=self._release_timeout_ms,
+            wait_reply=False,
         )
 
     _COMMIT_PENDING_MAX = 4096
@@ -1303,12 +1350,14 @@ class PeerKVBackend(HiCacheStorage):
                 addr=addr,
                 msg={"op": "demote_ok", "lease_id": lease_id, "pages": pages},
                 timeout_ms=self._release_timeout_ms,
+                wait_reply=False,
             )
             return
         self._rpc(
             addr=item.servicer_addr,
             msg={"op": "release", "lease_id": item.lease_id},
             timeout_ms=self._release_timeout_ms,
+            wait_reply=False,
         )
 
     def release_for_endpoint_retry(self, req_id: str, attempt_id: str) -> bool:

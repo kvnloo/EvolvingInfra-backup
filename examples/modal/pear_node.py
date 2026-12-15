@@ -366,6 +366,10 @@ class Phase:
         self.dir.mkdir(parents=True, exist_ok=True)
         self.workers = [w for w in ps.phase_workers(phase) if w["node"] == rank]
         self.procs: dict[str, subprocess.Popen] = {}
+        # "frontends": N: every rank runs its own share of the phase's frontends (T i on node i mod n_nodes).
+        self.t_local = ([i for i, n in enumerate(ps.frontend_nodes(phase, len(ips))) if n == rank]
+                        if phase.get("frontend") and phase.get("frontends") else [])
+        self.t_procs: dict[int, subprocess.Popen] = {}
 
     def start(self):
         self.trace_server = None
@@ -391,6 +395,15 @@ class Phase:
             self.procs[w["name"]] = base.start(cmd, str(self.dir), w["name"], env)
             log(f"{self.phase['name']}: launched {w['name']} ({w.get('kind', 'plain')}/{w.get('role', '-')}) "
                 f"on GPUs {w['base_gpu']}-{w['base_gpu'] + 3}")
+        if self.t_local:
+            ws = [w for w in ps.phase_workers(self.phase) if w.get("kind") == "symmetric"]
+            for i in self.t_local:
+                path = self.dir / f"t{i}.json"
+                path.write_text(json.dumps(ps.frontend_config(ws, self.ips, i, self.rank,
+                                                              bool(self.phase.get("p_image_dedup"))), indent=1))
+                self.t_procs[i] = start_service(ps.frontend_command(str(path), i), str(self.dir), f"t{i}",
+                                                {"PYTHONPATH": ps.DEV})
+                log(f"{self.phase['name']}: launched frontend t{i} on port {ps.FRONTEND_PORT + i}")
         if self.phase.get("stall_dump_s") and self.procs:
             self.stall_watch = StallWatch(self.dir, self.procs, self.phase["stall_dump_s"],
                                           bool(self.phase.get("router")) and self.rank == 0)
@@ -415,6 +428,20 @@ class Phase:
             time.sleep(5)
         for name in pending:
             state[name] = "not ready"
+        for i in self.t_local:
+            name = f"t{i}"
+            while time.time() - t0 < deadline_s:
+                p = self.t_procs[i]
+                if p.poll() is not None:
+                    state[name] = f"exited rc={p.returncode}"
+                    break
+                if http_ok(f"http://127.0.0.1:{ps.FRONTEND_PORT + i}/health"):
+                    state[name] = f"ready after {time.time() - t0:.0f}s"
+                    log(f"{self.phase['name']}: {name} {state[name]}")
+                    break
+                time.sleep(2)
+            else:
+                state[name] = "not ready"
         return state
 
     def stop(self):
@@ -422,6 +449,8 @@ class Phase:
             self.stall_watch.stop_event.set()
         for p in self.procs.values():
             kill_group(p)
+        for p in self.t_procs.values():
+            kill_group(p, timeout=30)
         kill_group(getattr(self, "trace_server", None), timeout=10)
         kill_group(getattr(self, "gpu_monitor", None), timeout=10)
         gpus = [g for w in self.workers for g in range(w["base_gpu"], w["base_gpu"] + 4)]
@@ -471,8 +500,13 @@ class Driver:
                 time.sleep(2)
             query_url = json.loads((pdir / "indexer" / "ready.json").read_text())["query_url"]
             out["indexer"] = query_url
-        if phase.get("frontend"):
-            (pdir / "t0.json").write_text(json.dumps(ps.frontend_config(ws, self.ips), indent=1))
+        if phase.get("frontend") and phase.get("frontends"):
+            # Every rank started its frontends with its workers (Phase.start) and reported them ready.
+            out["frontend"] = [ps.frontend_url(self.ips, i, n)
+                               for i, n in enumerate(ps.frontend_nodes(phase, len(self.ips)))]
+        elif phase.get("frontend"):
+            (pdir / "t0.json").write_text(json.dumps(ps.frontend_config(
+                ws, self.ips, p_image_dedup=bool(phase.get("p_image_dedup"))), indent=1))
             self.services["t0"] = start_service(ps.frontend_command(str(pdir / "t0.json")), str(pdir), "t0",
                                              {"PYTHONPATH": ps.DEV})
             t0 = time.time()
@@ -646,7 +680,11 @@ class Driver:
                 out.mkdir(parents=True, exist_ok=True)
                 n_gpus = 4 * sum(1 for w in ws.values() if w.get("kind") == "symmetric")
                 env = os.environ | {"NO_PROXY": "*", "no_proxy": "*", "PYTHONPATH": f"{ps.TRIE_SRC}:{ps.DEV}",
-                                    "EVOLVING_INFRA_REPLAY": json.dumps(ps.replay_env(self.ips, phase.get("kv_session_retention", False)))}
+                                    "EVOLVING_INFRA_REPLAY": json.dumps(ps.replay_env(
+                                        self.ips, phase.get("kv_session_retention", False),
+                                        ps.frontend_nodes(phase, len(self.ips)) if phase.get("frontends") else None))}
+                if phase.get("client_send_trace"):
+                    env["PEAR_CLIENT_SEND_TRACE"] = "1"
                 if st.get("capture_request_ids"):
                     env["PEAR_CAPTURE_REQUESTS"] = "1"
                 procs, logs = [], []

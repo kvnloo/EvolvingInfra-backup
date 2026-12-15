@@ -11,8 +11,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import collections
 import logging
 import os
+import threading
 import time
 import types
 from contextlib import asynccontextmanager
@@ -102,6 +104,10 @@ class TokenizerService:
         self.client = client
         self.ready = False
         self.upload_bytes = self.peak_upload_bytes = 0
+        # p_image_dedup: (prefill endpoint, image sha256) pairs already uploaded, oldest first.
+        self.p_images_sent = collections.OrderedDict()
+        self.p_images_lock = threading.Lock()  # PDForward.prepare builds uploads in worker threads
+        self.p_images_omitted = self.p_images_uploaded = 0
         self.callback_failures = 0
         self.callback_dropped = 0
         self.callback_outbox = CallbackOutbox(self)
@@ -674,6 +680,36 @@ class TokenizerService:
             or self.config.targets[target.endpoint] != config_id
         ):
             raise ProtocolError(409, "CONFIG_MISMATCH", "Target config does not match input.")
+
+    P_IMAGES_SENT_MAX = 262144
+
+    def p_images_to_send(self, endpoint: str, hashes: list) -> list:
+        """Layout indices of the images a prefill upload to `endpoint` must carry (p_image_dedup).
+
+        An image counts as sent once this node uploaded its sha256 to that endpoint; every
+        occurrence of an unsent image is kept. Records the request's images as sent, oldest
+        evicted first beyond P_IMAGES_SENT_MAX pairs.
+
+        Args:
+            endpoint: The prefill target's /generate URL.
+            hashes: The request's image sha256 values in layout order.
+
+        Returns:
+            Sorted layout indices of the images to upload.
+        """
+        with self.p_images_lock:
+            sent = self.p_images_sent
+            new = {h for h in hashes if (endpoint, h) not in sent}
+            for h in hashes:
+                key = (endpoint, h)
+                sent[key] = None
+                sent.move_to_end(key)
+            while len(sent) > self.P_IMAGES_SENT_MAX:
+                sent.popitem(last=False)
+            keep = [i for i, h in enumerate(hashes) if h in new]
+            self.p_images_uploaded += len(keep)
+            self.p_images_omitted += len(hashes) - len(keep)
+        return keep
 
     async def forward_pd(self, request: Request):
         """Consume a prepared input and execute an already selected split P/D plan.

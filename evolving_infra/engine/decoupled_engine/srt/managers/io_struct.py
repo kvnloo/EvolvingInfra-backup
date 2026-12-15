@@ -205,6 +205,10 @@ class GenerateReqInput:
     # Distributed preparation: exact image layout without pixels on the D leg.
     prepared_image_layout: Optional[Union[Dict, List[Dict]]] = None
     prepared_image_source: Optional[Union[Dict, List[Dict]]] = None
+    # Partial upload of a prefill leg (frontend p_image_dedup): the layout index of each
+    # image_data file. Omitted images stay metadata-only; the scheduler fetches one from
+    # prepared_image_source only if its tokens are outside the reused prefix.
+    prepared_image_indices: Optional[Union[List[int], List[Optional[List[int]]]]] = None
     # The video input. Like image data, it can be a file name, a url, or base64 encoded string.
     video_data: Optional[MultimodalDataInputFormat] = None
     # The audio input. Like image data, it can be a file name, a url, or base64 encoded string.
@@ -678,6 +682,15 @@ class GenerateReqInput:
                 raise ValueError(f"{field} must match the request batch size")
             else:
                 setattr(self, field, value * self.parallel_sample_num)
+        indices = self.prepared_image_indices
+        if indices is None:
+            self.prepared_image_indices = [None] * num
+        elif len(indices) != self.batch_size or any(
+            v is not None and not isinstance(v, list) for v in indices
+        ):
+            raise ValueError("prepared_image_indices must hold one list per request")
+        else:
+            self.prepared_image_indices = indices * self.parallel_sample_num
         self._normalize_video_data(num)
         self._normalize_audio_data(num)
         self._normalize_sampling_params(num)
@@ -1074,6 +1087,7 @@ class GenerateReqInput:
             image_data=self.image_data[i],
             prepared_image_layout=self.prepared_image_layout[i],
             prepared_image_source=self.prepared_image_source[i],
+            prepared_image_indices=self.prepared_image_indices[i],
             video_data=self.video_data[i],
             audio_data=self.audio_data[i],
             mm_hashes=self.mm_hashes[i] if self.mm_hashes is not None else None,

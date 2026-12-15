@@ -22,19 +22,8 @@ def test_fit_recovers_coefficients_and_rejects_changed_regime():
     assert good["coefficients"] == pytest.approx(expected, rel=1e-6)
     y[280:] *= 2
     assert not fit_steps(x, y)["passed"]
-    with pytest.raises(ValueError, match="not identifiable"):  # two varying columns in proportion
-        fit_steps(np.column_stack([np.ones(100), n[:100], 2 * n[:100]]), np.ones(100))
-
-
-def test_a_column_the_windows_cannot_inform_is_fitted_as_zero():
-    rng = np.random.default_rng(9)
-    steps = np.full(400, 8.0)  # windows of 8 steps
-    batch = rng.integers(8, 200, 400).astype(float)
-    x = np.column_stack([steps, batch, steps, np.zeros(400)])  # a second step term and an unseen one
-    fit = fit_steps(x, x @ [0.004, 0.001, 0.0, 0.0])
-    assert fit["unfitted_features"] == [2, 3]
-    assert fit["coefficients"] == pytest.approx([0.004, 0.001, 0.0, 0.0], rel=1e-6)
-    assert len(fit["holdout_coefficients"]) == 4
+    with pytest.raises(ValueError, match="not identifiable"):
+        fit_steps(np.ones((100, 3)), np.ones(100))
 
 
 

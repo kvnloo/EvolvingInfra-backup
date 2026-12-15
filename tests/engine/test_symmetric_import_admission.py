@@ -397,6 +397,9 @@ def _check_recompute(rank):
     sched._symmetric_materialize_images = MethodType(
         SchedulerSymmetricMixin._symmetric_materialize_images, sched
     )
+    sched._sym_recover_deferred_images = MethodType(
+        SchedulerSymmetricMixin._sym_recover_deferred_images, sched
+    )
     register = MethodType(SchedulerSymmetricMixin.symmetric_add_request, sched)
     register(req, is_retracted=True)
     assert req.import_mark is None and sched._symmetric_recompute_pending == {
@@ -415,6 +418,8 @@ def _check_recompute(rank):
         vote = RecomputeAdmission.begin(sched)
         ret = Scheduler.get_new_batch_prefill(sched, running, recompute=vote)
         batch = ret.batch_to_run
+        # A failed attempt is remembered for SGLANG_SYMMETRIC_RECOMPUTE_RETRY_PASSES.
+        assert (getattr(sched, "_sym_recompute_failed", None) is None) == (batch is not None)
         actual = (
             None
             if batch is None
@@ -609,6 +614,141 @@ def test_four_ranks_readmit_the_same_local_recompute(tmp_path):
     torch.multiprocessing.start_processes(
         _run_recompute,
         args=(str(tmp_path / "store"),),
+        nprocs=4,
+        join=True,
+        start_method="fork",
+    )
+
+
+def test_failed_recompute_retries_after_a_request_leaves(monkeypatch):
+    from decoupled_engine.srt.managers.scheduler import (
+        _symmetric_recompute_gate_key,
+        _symmetric_recompute_gated,
+    )
+
+    sched = SimpleNamespace(chunked_req=None, _sym_recompute_epoch=3, _sym_pass_no=10)
+    pending = {"a": object()}
+
+    def gated():
+        return _symmetric_recompute_gated(sched, pending)
+
+    monkeypatch.setenv("SGLANG_SYMMETRIC_RECOMPUTE_RETRY_PASSES", "4")
+    assert not gated()  # no failed attempt yet
+    sched._sym_recompute_failed = (_symmetric_recompute_gate_key(sched, pending), 10)
+    sched._sym_pass_no = 11
+    assert gated()  # nothing changed since the failure
+    sched._sym_pass_no = 14
+    assert not gated()  # retry after the configured number of passes
+    sched._sym_pass_no = 12
+    sched._sym_recompute_epoch = 4
+    assert not gated()  # a request left the running batch
+    sched._sym_recompute_epoch = 3
+    pending["b"] = object()
+    assert not gated()  # another request was retracted
+    del pending["b"]
+    sched.chunked_req = object()
+    assert not gated()  # a recompute chunk in progress always continues
+    sched.chunked_req = None
+    assert gated()
+    monkeypatch.setenv("SGLANG_SYMMETRIC_RECOMPUTE_RETRY_PASSES", "0")
+    assert not gated()  # off: retry in every pass
+
+
+def _run_image_recovery(rank, init_file, outcome):
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=4,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        _check_image_recovery(rank, outcome)
+    finally:
+        dist.destroy_process_group()
+
+
+def _check_image_recovery(rank, outcome):
+    import os
+    import threading
+    from types import MethodType
+
+    from decoupled_engine.srt.disaggregation.symmetric.scheduler_mixin import (
+        SchedulerSymmetricMixin,
+    )
+    from decoupled_engine.srt.managers.schedule_batch import (
+        MultimodalDataItem,
+        MultimodalInputs,
+    )
+    from decoupled_engine.srt.multimodal.modality import Modality
+
+    os.environ["SGLANG_SYMMETRIC_ASYNC_IMAGE_RECOVERY"] = "1"
+    req = Req(
+        rid="retracted-with-images",
+        origin_input_text="",
+        origin_input_ids=array("q", range(64)),
+        sampling_params=SamplingParams(temperature=0, max_new_tokens=8),
+    )
+    req.import_mark = object()
+    image = MultimodalDataItem(
+        modality=Modality.IMAGE,
+        model_specific_data={
+            "prepared_image_source": "tokenizer",
+            "image_config": {"layout_type": "qwen3_5"},
+        },
+    )
+    req.multimodal_inputs = MultimodalInputs(mm_items=[image])
+    released = threading.Event()  # this rank's background recovery may finish
+
+    def recover(sched, r):
+        assert released.wait(30)
+        return not (outcome == "fail" and rank == 2)
+
+    from decoupled_engine.srt.disaggregation.symmetric import scheduler_mixin
+
+    scheduler_mixin._recover_images = recover  # this forked rank only
+
+    aborted = []
+    sched = SimpleNamespace(
+        waiting_queue=[],
+        tree_cache=SimpleNamespace(symmetric_decode_capacity=object()),
+        _abort_on_queued_limit=lambda r: False,
+        _prefetch_kvcache=lambda r: None,
+        import_queue=SimpleNamespace(consensus=RankConsensus(dist.group.WORLD, 4)),
+        output_streamer=SimpleNamespace(stream_output=lambda reqs, lp: aborted.extend(reqs)),
+    )
+    for name in ("_symmetric_start_image_recovery", "symmetric_poll_image_recoveries"):
+        setattr(sched, name, MethodType(getattr(SchedulerSymmetricMixin, name), sched))
+
+    MethodType(SchedulerSymmetricMixin.symmetric_add_request, sched)(req, is_retracted=True)
+    # The loop goes on: the request waits outside the queue and the recompute registry.
+    assert sched.waiting_queue == [] and sched._symmetric_recompute_pending == {}
+    # Every rank but rank 1 finishes its recovery first.
+    if rank != 1:
+        released.set()
+        sched._sym_image_recoveries[0][2].result(30)
+    sched.symmetric_poll_image_recoveries()
+    if outcome == "fail":
+        # Rank 2 failed: every rank aborts at this vote, rank 1 still recovering included.
+        assert aborted == [req] and req.finished_reason is not None
+        assert sched.waiting_queue == [] and sched._symmetric_recompute_pending == {}
+        released.set()
+        return
+    # Rank 1 has not finished: every rank keeps waiting.
+    assert sched.waiting_queue == [] and not aborted
+    released.set()
+    sched._sym_image_recoveries[0][2].result(30)
+    sched.symmetric_poll_image_recoveries()
+    assert sched.waiting_queue == [req] and not aborted
+    assert sched._symmetric_recompute_pending == {req.rid: req}
+    assert sched._sym_image_recoveries == []
+
+
+@pytest.mark.parametrize("outcome", ["ok", "fail"])
+def test_four_ranks_recover_retracted_images_off_the_loop(tmp_path, outcome):
+    torch.multiprocessing.start_processes(
+        _run_image_recovery,
+        args=(str(tmp_path / "store"), outcome),
         nprocs=4,
         join=True,
         start_method="fork",

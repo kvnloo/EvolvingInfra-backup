@@ -488,6 +488,24 @@ class PDForward:
             # Common includes all sampling params, including max_new_tokens. SGLang's
             # symmetric export mode stops after the first token and needs its metadata.
             common = orjson.dumps(payload)[:-1]
+            prefill_common = common
+            images = payload.get("image_data")
+            layout = payload.get("prepared_image_layout")
+            if (self.service.config.p_image_dedup and isinstance(images, list) and images
+                    and isinstance(layout, dict)
+                    and len(layout.get("images") or ()) == len(images)):
+                # p_image_dedup: the prefill leg gets only the images not yet sent to it;
+                # the worker fetches an omitted one only if it must recompute its tokens.
+                keep = self.service.p_images_to_send(
+                    self.plan.prefill.target.endpoint,
+                    [info["sha256"] for info in layout["images"]])
+                if len(keep) < len(images):
+                    partial = dict(payload, image_data=[images[i] for i in keep],
+                                   prepared_image_indices=keep)
+                    given = payload.get("mm_content_hashes")
+                    if isinstance(given, list) and len(given) == len(images):
+                        partial["mm_content_hashes"] = [given[i] for i in keep]
+                    prefill_common = orjson.dumps(partial)[:-1]
             # Keep original images with the resumable input, but omit their
             # bytes from D's upload. Both workers receive the same layout.
             if "image_data" in payload:
@@ -513,19 +531,24 @@ class PDForward:
                 if self.plan.decode.kv_session is not None:
                     d["kv_session"] = self.plan.decode.kv_session.model_dump()
                 ds = [d]
-            return (common, decode_common, b"," + orjson.dumps(p)[1:],
+            return (common, prefill_common, decode_common, b"," + orjson.dumps(p)[1:],
                     [b"," + orjson.dumps(d)[1:] for d in ds])
 
-        common, decode_common, p_suffix, d_suffixes = await asyncio.to_thread(build)
+        common, prefill_common, decode_common, p_suffix, d_suffixes = await asyncio.to_thread(build)
         entry.data = b""
         self.stream = entry.stream
         self.resumable = self.stream
         if self.stream or decode_common is not common:
             self.input_body = common
-        shared = decode_common is common
         k = len(d_suffixes)
-        common = SharedBody(common, self.service, owners=1 + k if shared else 1)
-        decode_common = common if shared else SharedBody(decode_common, self.service, owners=k)
+        if prefill_common is not common:
+            # p_image_dedup: the full input stays only in input_body (image recovery).
+            common = SharedBody(prefill_common, self.service, owners=1)
+            decode_common = SharedBody(decode_common, self.service, owners=k)
+        else:
+            shared = decode_common is common
+            common = SharedBody(common, self.service, owners=1 + k if shared else 1)
+            decode_common = common if shared else SharedBody(decode_common, self.service, owners=k)
         self.uploads = {
             "prefill": SharedUpload(common, p_suffix, lambda: self.report("prefill", "uploaded")),
         }

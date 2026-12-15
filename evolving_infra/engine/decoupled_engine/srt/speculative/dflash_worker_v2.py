@@ -2556,6 +2556,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         assert self._accept_len_buf is not None
         slot = self._accept_bonus_buffer_slot
         self._accept_bonus_buffer_slot = (slot + 1) % 2
+        if self.pear_result_publisher is not None:
+            self.pear_result_publisher.before_accept(self._out_tokens_bufs[slot])
         return (
             self._accept_len_buf[:bs],
             self._commit_lens_bufs[slot][:bs],
@@ -3476,6 +3478,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                 bs=bs,
                 target_predict=target_predict,
             )
+            if self.pear_result_publisher is not None:
+                host_publication = self.pear_result_publisher.after_accept(out_tokens, commit_lens)
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,

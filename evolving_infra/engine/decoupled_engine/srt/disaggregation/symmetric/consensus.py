@@ -29,6 +29,7 @@ from __future__ import annotations
 from typing import Callable, List, Optional, Sequence
 
 from decoupled_engine.srt.managers.scheduler_components import collective_guard
+from decoupled_engine.srt.managers.scheduler_components.phase_timers import phase
 
 FAILED = -1
 PENDING = 0
@@ -74,7 +75,8 @@ class RankConsensus:
         if not self.enabled or not states:
             return list(states)
         self.stats_rounds += 1
-        return self._reduce(states, self.group)
+        with phase("sym.vote"):
+            return self._reduce(states, self.group)
 
 
 def local_consensus() -> RankConsensus:

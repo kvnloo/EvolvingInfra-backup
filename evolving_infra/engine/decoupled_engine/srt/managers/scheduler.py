@@ -297,7 +297,9 @@ from decoupled_engine.srt.managers.scheduler_components.output_streamer import (
 )
 from decoupled_engine.srt.managers.scheduler_components.phase_timers import (
     PHASES,
+    LoopStallSampler,
     apply_gil_switch_interval,
+    install_collective_timers,
     launch_marker,
     phase,
     sync_debug_site,
@@ -2236,7 +2238,11 @@ class Scheduler(
         # SGLANG_KV_EVENTS_BATCH_PUBLISH: the pass's KV events go out once, at
         # its end. None when off (no call).
         kv_events_end_pass = kv_events_end_pass_hook(self)
+        stall_tb_s = envs.SGLANG_SCHED_STALL_TRACEBACK_S.get()
+        stall_sampler = LoopStallSampler(stall_tb_s) if stall_tb_s > 0 else None
         while True:
+            if stall_sampler is not None:
+                stall_sampler.tick()
             if self.gracefully_exit:
                 break
 
@@ -2442,8 +2448,12 @@ class Scheduler(
         # SGLANG_SCHED_PHASE_TIMERS: loop steps as loop.* phases (launch gap
         # attribution); off: one local bool test per step.
         _t = 0.0
+        stall_tb_s = envs.SGLANG_SCHED_STALL_TRACEBACK_S.get()
+        stall_sampler = LoopStallSampler(stall_tb_s) if stall_tb_s > 0 else None
 
         while True:
+            if stall_sampler is not None:
+                stall_sampler.tick()
             timers_on = PHASES.enabled
             if self.gracefully_exit:
                 if host_prefetch is not None:
@@ -3531,8 +3541,9 @@ class Scheduler(
             self.publish_load_snapshot(force=True)
 
     def maybe_init_sched_tracer(self) -> None:
-        # JSONL observability traces (--sched-trace-dir). attn_tp_rank 0 only,
-        # mirroring the request-time-stats gate in SchedulerOutputStreamer.
+        # JSONL observability traces (--sched-trace-dir). attn_tp_rank 0 only, mirroring
+        # the request-time-stats gate in SchedulerOutputStreamer; every rank with
+        # SGLANG_SCHED_TRACE_ALL_RANKS (the per-launch iteration records only).
         self.sched_tracer = None
         # M0 phase timers: TP0 logs the 60 s summary (no-op with the flag off).
         PHASES.log_summary = get_parallel().attn_tp_rank == 0 or bool(PHASES.window_path)
@@ -3549,12 +3560,19 @@ class Scheduler(
                 PHASES.gap_log_ms,
                 PHASES.gap_log_per_min,
             )
-        if (
-            self.server_args.sched_trace_dir is not None
-            and get_parallel().attn_tp_rank == 0
+        is_rank0 = get_parallel().attn_tp_rank == 0
+        if self.server_args.sched_trace_dir is not None and (
+            is_rank0 or envs.SGLANG_SCHED_TRACE_ALL_RANKS.get()
         ):
+            trace_dir = self.server_args.sched_trace_dir
+            if not is_rank0:
+                # SGLANG_SCHED_TRACE_ALL_RANKS: the other ranks write one directory
+                # down, so readers of <dir>/iter_trace*.jsonl still see rank 0 only.
+                trace_dir = os.path.join(
+                    trace_dir, "ranks", f"tp{get_parallel().attn_tp_rank}"
+                )
             self.sched_tracer = SchedTracer(
-                trace_dir=self.server_args.sched_trace_dir,
+                trace_dir=trace_dir,
                 dp_rank=get_parallel().dp_rank or 0,
                 pp_rank=get_parallel().pp_rank,
                 dsv4_window=getattr(
@@ -3562,6 +3580,8 @@ class Scheduler(
                 )
                 == "window",
             )
+            if not is_rank0:
+                return
             if os.environ.get("PEAR_PREFILL_QUEUE_TRACE") == "1":
                 from decoupled_engine.srt.managers.scheduler_components.prefill_queue_probe import (
                     PrefillQueueProbe,
@@ -4468,6 +4488,18 @@ class Scheduler(
 
             matched_len = req.prefix_len + req.host_hit_length
             req.storage_prefetch_last_match_len = matched_len
+            trace = getattr(tree_cache, "_pf_trace", None)
+            if trace is not None:
+                # SGLANG_DEBUG_PREFETCH_DIVERGENCE: the gate inputs below.
+                trace.note(
+                    "pkv",
+                    req.rid,
+                    f"prefix={req.prefix_len} host={req.host_hit_length} "
+                    f"anchor={last_host_node} "
+                    f"backed={int(tree_cache.is_backuped(last_host_node))} "
+                    f"root={int(tree_cache.is_root(last_host_node))} "
+                    f"node={req.last_node} hint={int(req.kv_pull_hint is not None)}",
+                )
 
             if (
                 tree_cache.is_backuped(last_host_node)
@@ -4530,6 +4562,30 @@ class Scheduler(
         ):
             self._retry_storage_prefetch(req, storage_hit_end)
 
+    def _process_space_waits(self) -> None:
+        """SGLANG_QUEUED_KV_PROTECT: issue the pulls that waited for host room,
+        oldest first; the first that still finds no room keeps the rest waiting
+        (a later, smaller pull never overtakes it). Queue order and the room
+        check are replicated, so every rank issues the same pulls."""
+        cache = self.tree_cache
+        waits = getattr(cache, "storage_space_waits", None)
+        if waits is None:
+            return
+        cache.tick_space_waits()
+        if not waits:
+            return
+        now = cache.storage_space_wait_pass
+        for req in self.waiting_queue:
+            entry = waits.get(req.rid)
+            if entry is None:
+                continue
+            storage_hit_end, due = entry
+            if due > now:
+                break
+            self._prefetch_kvcache(req, storage_hit_end)
+            if req.rid in waits:
+                break
+
     def _retry_storage_prefetch(
         self, req: Req, storage_hit_end: Optional[int] = None
     ) -> None:
@@ -4551,9 +4607,17 @@ class Scheduler(
         self._prefetch_kvcache(req, storage_hit_end)
 
     def _prefetch_after_device_hit_loss(self, req: Req) -> bool:
-        """Re-query an L3 range newly exposed by queue-time device eviction."""
+        """Re-query an L3 range newly exposed by queue-time device eviction.
+
+        SGLANG_REPULL_BY_COST: the expected match also covers the request's
+        landed pull, and the lost span is pulled again only when its estimated
+        pull beats its estimated prefill (otherwise it is prefilled)."""
         previous_match_len = req.storage_prefetch_last_match_len
         buffer_pipeline = self.tree_cache.buffer_pipeline
+        by_cost = envs.SGLANG_REPULL_BY_COST.get()
+        if by_cost:
+            landed_end = self.tree_cache.prefetch_landed_end(req.cache_request_handle)
+            previous_match_len = max(previous_match_len or 0, landed_end)
         if not previous_match_len or (
             buffer_pipeline is not None
             and buffer_pipeline.has_staged(req.cache_request_handle)
@@ -4561,6 +4625,19 @@ class Scheduler(
             return False
         current_match_len = req.prefix_len + req.host_hit_length
         if current_match_len >= previous_match_len:
+            return False
+        if by_cost and not self.tree_cache.repull_cheaper(
+            previous_match_len - current_match_len, current_match_len
+        ):
+            logger.info(
+                "HiCache prefix shrank before admission req=%s expected=%d current=%d; "
+                "prefilled (cheaper than a re-pull)",
+                req.rid,
+                previous_match_len,
+                current_match_len,
+            )
+            req.storage_prefetch_last_match_len = current_match_len
+            self.tree_cache.prefetch_landed_end_by_reqid.pop(req.cache_request_handle, None)
             return False
         if (
             req.storage_prefetch_retry_attempts
@@ -5047,6 +5124,7 @@ class Scheduler(
         ):
             self.tree_cache.check_hicache_events()
             if self.enable_hicache_storage and should_retry_storage_prefetch:
+                self._process_space_waits()
                 self._process_storage_prefetch_retries()
                 if getattr(self, "jit_pull", None) is not None:
                     # (b1) Issue the deferred peer pulls of the requests that
@@ -5136,6 +5214,9 @@ class Scheduler(
         running_batch.filter_batch()
         if running_batch.batch_size() < running_bs:
             running_batch.batch_is_full = False
+            # A request left: memory a blocked recompute waits for may be free.
+            self._sym_recompute_epoch = getattr(self, "_sym_recompute_epoch", 0) + 1
+        self._sym_pass_no = getattr(self, "_sym_pass_no", 0) + 1
 
         if self.disaggregation_mode == DisaggregationMode.SYMMETRIC:
             # symmetric P/D: free released exports, PREBUILT ready imports
@@ -5148,7 +5229,11 @@ class Scheduler(
             defer_prefill = self._should_defer_prefill(running_batch)
             recompute = None
             pending = getattr(self, "_symmetric_recompute_pending", None)
-            if pending:
+            if pending and _symmetric_recompute_gated(self, pending):
+                # The last attempt failed and nothing that frees memory happened
+                # since (same decision on every rank: TP-consistent inputs only).
+                defer_prefill = True
+            elif pending:
                 # Keep the configured decode/prefill cadence and match every
                 # rank's defer decision before entering local admission.
                 defer_prefill = not self.import_queue.consensus.agree(
@@ -5164,6 +5249,11 @@ class Scheduler(
                 )
                 new_batch = prefill_plan.batch_to_run
                 running_batch = prefill_plan.running_batch
+            guard = getattr(self, "queued_prefix_guard", None)
+            if guard is not None and self.disaggregation_mode == DisaggregationMode.SYMMETRIC:
+                # SGLANG_QUEUED_KV_PROTECT: release the locks of admitted and
+                # departed P-legs (every rank, same point of the pass).
+                guard.step(new_batch)
 
         need_mlp_sync = self.require_mlp_sync
         if (
@@ -5291,6 +5381,12 @@ class Scheduler(
                 recompute.decide()
             if ret is None:
                 recompute.release_unadmitted_state()
+                self._sym_recompute_failed = (
+                    _symmetric_recompute_gate_key(self, self._symmetric_recompute_pending),
+                    getattr(self, "_sym_pass_no", 0),
+                )
+            else:
+                self._sym_recompute_failed = None
             if recompute.complete:
                 self._symmetric_recompute_pending.pop(recompute.req.rid, None)
 
@@ -5559,6 +5655,10 @@ class Scheduler(
             if need_mode and self.late_d_need_skip(req, adder):
                 self._revert_unadded_mamba(req, adder)
                 continue
+            # Frontend p_image_dedup: the omitted images whose tokens this
+            # prefill computes are fetched before its tokens are allocated.
+            if recompute is None and not self._sym_recover_deferred_images(req):
+                continue
             res = adder.add_one_req(
                 req,
                 has_chunked_req=(self.chunked_req is not None),
@@ -5628,6 +5728,18 @@ class Scheduler(
             batch_chunked_req.inflight_middle_chunks += 1
 
         set_time_batch(can_run_list, "set_forward_entry_time")
+
+        # Frontend p_image_dedup: the computed span is final now (a host load-back
+        # may cover less than the match promised); an omitted image left in it is
+        # fetched here, or the prefill cannot run.
+        for req in can_run_list:
+            # The span prepare_for_extend computes: [prefix_len, extend_end).
+            if not self._sym_recover_deferred_images(
+                req, start=req.prefix_len, end=req.extend_end
+            ):
+                raise RuntimeError(
+                    f"Deferred image recovery failed for admitted request {req.rid}"
+                )
 
         # Create a new batch
         new_batch = ScheduleBatch.init_new(
@@ -7144,6 +7256,30 @@ class Scheduler(
             success = False
         return success
 
+    def _host_cache_info(self) -> Optional[dict]:
+        """Host KV tier of this rank, or None without a hierarchical cache.
+
+        kv_tokens: tokens the cache can keep in the host KV pool, the pool size minus the
+        pages held back for peer KV leases.
+        """
+        if not self.enable_hierarchical_cache:
+            return None
+        from decoupled_engine.srt.mem_cache.hicache_storage import PoolName
+
+        # A hybrid model's cache keeps one host pool per state kind (host_pool_group);
+        # a KV-only cache keeps its host KV pool on the cache controller.
+        group = getattr(self.tree_cache, "host_pool_group", None)
+        if group is not None:
+            kv_pool = group.entry_map[PoolName.KV].host_pool
+        else:
+            controller = getattr(self.tree_cache, "cache_controller", None)
+            kv_pool = getattr(controller, "mem_pool_host", None)
+        if kv_pool is None:
+            return None
+        allocator = getattr(kv_pool, "slot_allocator", None)
+        reserved = 0 if allocator is None else allocator.reserve_slots
+        return dict(kv_tokens=int(kv_pool.logical_size) - int(reserved))
+
     def get_internal_state(self, recv_req: GetInternalStateReq):
         output = self.internal_state.get_internal_state(recv_req)
         # EI readback entries (upstream moved the readback into
@@ -7164,6 +7300,11 @@ class Scheduler(
         tree_cache = getattr(self, "tree_cache", None)
         if getattr(tree_cache, "dsv4_uniform_swa_residency", "full") == "window":
             ei_state["dsv4_window"] = tree_cache.dsv4_window_info()
+
+        # The host KV tokens the P/D planner reads at start (its P-side cache capacity).
+        host_cache = self._host_cache_info()
+        if host_cache is not None:
+            ei_state["host_cache"] = host_cache
         if ei_state:
             from decoupled_engine.srt.utils.msgspec_utils import msgspec_to_builtins
 
@@ -8056,6 +8197,28 @@ class Scheduler(
         pass
 
 
+def _symmetric_recompute_gate_key(scheduler, pending) -> Tuple[int, int]:
+    """SGLANG_SYMMETRIC_RECOMPUTE_RETRY_PASSES: what may free memory for a blocked
+    recompute, as TP-consistent counts: requests that left the running batch, and
+    retracted requests waiting."""
+    return getattr(scheduler, "_sym_recompute_epoch", 0), len(pending)
+
+
+def _symmetric_recompute_gated(scheduler, pending) -> bool:
+    """SGLANG_SYMMETRIC_RECOMPUTE_RETRY_PASSES: skip this pass's recompute
+    admission (and its TP votes) after a failed attempt while no request left
+    the running batch or was retracted and fewer passes went by."""
+    passes = envs.SGLANG_SYMMETRIC_RECOMPUTE_RETRY_PASSES.get()
+    failed = getattr(scheduler, "_sym_recompute_failed", None)
+    if passes <= 0 or failed is None or scheduler.chunked_req is not None:
+        return False
+    key, at = failed
+    return (
+        key == _symmetric_recompute_gate_key(scheduler, pending)
+        and getattr(scheduler, "_sym_pass_no", 0) - at < passes
+    )
+
+
 def dispatch_event_loop(scheduler: Scheduler):
     if scheduler.server_args.enable_pd_role_switch:
         return role_switch.run_event_loop_supervisor(
@@ -8195,6 +8358,11 @@ def configure_scheduler_process(
     # Configure the logger
     configure_logger(server_args, prefix=prefix)
     suppress_other_loggers()
+    install_collective_timers()
+    if envs.SGLANG_SHM_CPU_ALL_REDUCE.get():
+        from decoupled_engine.srt.distributed import shm_cpu_all_reduce
+
+        shm_cpu_all_reduce.install()
 
     # Set cpu affinity to this gpu process
     if envs.SGLANG_SET_CPU_AFFINITY.get():

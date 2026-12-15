@@ -832,6 +832,11 @@ class PeerKVServicer:
             target=self._serve_loop, daemon=True, name="peer-kv-servicer"
         )
         self._thread.start()
+        net_counters_s = float(envs.SGLANG_PEAR_NET_COUNTERS_S.get())
+        if net_counters_s > 0 and attn_tp_rank == 0 and pp_rank == 0:
+            from decoupled_engine.srt.utils.network import log_net_counters
+
+            log_net_counters(net_counters_s, f"port={bind_port}")
         # Do not advertise an engine whose peer endpoint failed to bind.
         if not self._startup_done.wait(timeout=30):
             self._stop_event.set()
@@ -858,14 +863,21 @@ class PeerKVServicer:
         its endpoint page, or a shorter endpoint whose page has one. The tree
         publishes a node's slot with push_mamba_store and withdraws it with
         push_mamba_removed before freeing it; the KV pages of the same key
-        can stay served after the state is withdrawn. MambaPoolHost's free is
-        wrapped (_mamba_free): a freed slot's generation moves, so a
-        publication not yet withdrawn in the shadow can never serve a reused
-        slot, and a slot a lease holds goes back to the pool only when the
-        lease lets go of it (_mamba_unpin)."""
+        can stay served after the state is withdrawn.
+
+        With SGLANG_PEER_KV_MAMBA_RESERVE_SLOTS > 0 the pool's PageSlotAllocator
+        pins a leased slot (generation checked under the pool lock) and keeps
+        it out of the free lists after the tree frees it, while
+        available_size() still counts it, as for the KV anchor. Otherwise
+        MambaPoolHost's free is wrapped (_mamba_free): a freed slot's
+        generation moves, so a publication not yet withdrawn in the shadow can
+        never serve a reused slot, and a slot a lease holds goes back to the
+        pool only when the lease lets go of it (_mamba_unpin)."""
         from decoupled_engine.srt.mem_cache.hicache_storage import PoolName
 
         self._mamba_pool = None
+        self._mamba_slots = None
+        self._mamba_peak_protected = 0
         self._mamba_name = str(PoolName.MAMBA)
         self._mamba_shadow: Dict[str, Tuple[int, int]] = {}
         self._mamba_gen: Dict[int, int] = {}
@@ -880,6 +892,15 @@ class PeerKVServicer:
             logger.info("PeerKVServicer: Mamba host pool %s is not served", type(pool).__name__)
             return
         self._mamba_pool = pool
+        self._mamba_slots = getattr(pool, "slot_allocator", None)
+        if self._mamba_slots is not None:
+            logger.info(
+                "PeerKVServicer: Mamba state slots pinned in the pool allocator, "
+                "reserve %d of %d slots",
+                self._mamba_slots.reserve_pages,
+                self._mamba_slots.num_slots,
+            )
+            return
         self._mamba_free_orig = pool.free
         self._mamba_clear_orig = pool.clear
         pool.free = self._mamba_free
@@ -922,7 +943,12 @@ class PeerKVServicer:
             return
         slot = int(host_value.reshape(-1)[0])
         with self._mamba_pool.lock:
-            generation = self._mamba_gen.get(slot, 0)
+            if self._mamba_slots is not None:
+                (generation,) = self._mamba_slots.page_generation(
+                    torch.tensor([slot], dtype=torch.int64)
+                )
+            else:
+                generation = self._mamba_gen.get(slot, 0)
         self._deltas.put((_DELTA_MAMBA_STORE, (key, slot, generation)))
 
     def push_mamba_removed(self, key: str) -> None:
@@ -941,9 +967,22 @@ class PeerKVServicer:
         slot, generation = entry
         pool = self._mamba_pool
         with pool.lock:
-            if self._mamba_gen.get(slot, 0) != generation:
+            if self._mamba_slots is not None:
+                # Refused when freed (or reused) since it was published, or
+                # when the reserve is full.
+                if not self._mamba_slots.try_pin(
+                    torch.tensor([slot], dtype=torch.int64),
+                    [generation],
+                    demand_key=("mamba", key),
+                ):
+                    return None, None
+                self._mamba_peak_protected = max(
+                    self._mamba_peak_protected, self._mamba_slots.num_protected
+                )
+            elif self._mamba_gen.get(slot, 0) != generation:
                 return None, None  # freed (and maybe reused) since it was published
-            self._mamba_pins[slot] = self._mamba_pins.get(slot, 0) + 1
+            else:
+                self._mamba_pins[slot] = self._mamba_pins.get(slot, 0) + 1
         try:
             ptrs, lens = pool.get_page_buffer_meta(torch.tensor([slot], dtype=torch.int64))
             segments = [[int(p), int(n)] for p, n in zip(ptrs, lens)]
@@ -959,6 +998,16 @@ class PeerKVServicer:
         back to the pool now (after ``cool_s`` for an expired lease, whose
         read may still be in flight)."""
         if not slots or self._mamba_pool is None:
+            return
+        if self._mamba_slots is not None:
+            try:
+                with self._mamba_pool.lock:
+                    self._mamba_slots.unpin(
+                        torch.tensor(list(slots), dtype=torch.int64), cool_s
+                    )
+            except Exception:
+                self._pin_leaks += 1
+                logger.exception("PeerKVServicer: Mamba unpin failed (pin leak)")
             return
         if cool_s > 0:
             self._mamba_cooling.append((time.monotonic() + cool_s, list(slots)))
@@ -983,9 +1032,25 @@ class PeerKVServicer:
             logger.exception("PeerKVServicer: Mamba unpin failed (pin leak)")
 
     def _mamba_drain_cooling(self, now_mono: float) -> None:
+        if self._mamba_slots is not None:
+            with self._mamba_pool.lock:
+                self._mamba_slots.drain_cooling(now_mono)
+            return
         while self._mamba_cooling and self._mamba_cooling[0][0] <= now_mono:
             _, slots = self._mamba_cooling.popleft()
             self._mamba_unpin(slots)
+
+    def _mamba_reserve_full(self) -> bool:
+        slots = self._mamba_slots
+        if slots is None:
+            return False
+        with self._mamba_pool.lock:
+            return slots.pin_cap_pages - slots.num_protected <= 0
+
+    def _mamba_refused_by_reserve(self, refusals_before: int) -> bool:
+        """The last Mamba pin was cut by the reserve (stats counter moved)."""
+        slots = self._mamba_slots
+        return slots is not None and slots.stats_pin_refused_reserve > refusals_before
 
     def _install_poison_hooks(self) -> None:
         """Debug detector (SGLANG_PEER_KV_POISON_ON_RELEASE): overwrite the
@@ -1570,6 +1635,27 @@ class PeerKVServicer:
                 f"touch_dropped_by_lookup={self.touch_dropped_by_lookup}",
                 f"touch_lookup_no_rid={self._touch_lookup_no_rid}",
             ]
+        kv_anchor = getattr(self, "_kv_anchor", None)
+        kv_slots = getattr(kv_anchor, "slot_allocator", None)
+        if kv_slots is not None and getattr(kv_slots, "dynamic", False):
+            with kv_anchor.lock:
+                parts += self._dynamic_reserve_parts("kv", kv_slots)
+        if self._mamba_slots is not None:
+            with self._mamba_pool.lock:
+                stats = self._mamba_slots.stats()
+                dynamic = (
+                    self._dynamic_reserve_parts("mamba", self._mamba_slots)
+                    if self._mamba_slots.dynamic
+                    else []
+                )
+            parts += [
+                f"mamba_pin_refused_reserve={stats['pin_refused_reserve']}",
+                f"mamba_pin_refused_stale={stats['pin_refused_stale']}",
+                f"mamba_protected_peak={self._mamba_peak_protected}",
+                f"mamba_quarantined_total={stats['quarantined_total']}",
+                f"mamba_cooled_total={stats['cooled_total']}",
+                *dynamic,
+            ]
         if self._demote_counters:
             parts += [
                 f"demote_outbox_drops={self.demote_outbox_drops}",
@@ -1580,6 +1666,24 @@ class PeerKVServicer:
                 f"demote_commit_unknown={self.demote_commit_unknown}",
             ]
         return " ".join(parts) if parts else None
+
+    @staticmethod
+    def _dynamic_reserve_parts(label: str, slots: Any) -> List[str]:
+        """Dynamic reserve of one pool since the last counters line (caller
+        holds the pool lock): installed / time-weighted mean / maximum reserve,
+        maximum protected pages, installs, cumulative cap refusals and the
+        evictions that made room after a larger reserve."""
+        w = slots.take_window_stats()
+        return [
+            f"{label}_reserve={w['reserve']}",
+            f"{label}_reserve_mean={w['reserve_mean']}",
+            f"{label}_reserve_max={w['reserve_max']}",
+            f"{label}_protected_max={w['protected_max']}",
+            f"{label}_reserve_installs={w['installs']}",
+            f"{label}_pin_refused_reserve={slots.stats_pin_refused_reserve}",
+            f"{label}_deficit_evictions={slots.stats_deficit_evictions}",
+            f"{label}_deficit_slots={slots.stats_deficit_slots}",
+        ]
 
     def _maybe_log_counters(self, now_mono: float) -> None:
         if now_mono - self._counters_logged_at < self._COUNTERS_LOG_S:
@@ -1979,14 +2083,37 @@ class PeerKVServicer:
 
         # --- pin the KV-anchor pages (slot + generation, prefix semantics) ---
         kv_slots = self._kv_anchor.slot_allocator
+        reserve_refusals = kv_slots.stats_pin_refused_reserve
         num_pages = self._pin_entries(
             self._kv_anchor,
             [e.kv_indices for e in entries],
             [e.kv_gen for e in entries],
+            demand_key=("kv", confirmed, hashes[confirmed - 1]),
         )
+        if kv_slots.dynamic and kv_slots.stats_pin_refused_reserve > reserve_refusals:
+            # Dynamic reserve: a prefix cut by the reserve is refused, not
+            # granted shorter; the next agreement covers the recorded demand
+            # and the reader's retry (kv_reserve) gets the whole prefix.
+            if num_pages:
+                self._unpin([e.kv_indices for e in entries[:num_pages]], [], cool_s=0.0)
+            reply = self._lookup_reply(
+                t0,
+                hashes,
+                0,
+                0,
+                "",
+                "kv_reserve",
+                num_pages_partial=confirmed,
+                trace_metadata=trace_metadata,
+                confirmed=confirmed,
+                lookup_tick=lookup_tick,
+            )
+            # The reader retries a reserve refusal it can see.
+            reply["refused_reason"] = "kv_reserve"
+            return reply
         if num_pages == 0:
             with self._kv_anchor.lock:
-                exhausted = kv_slots.reserve_pages - kv_slots.num_protected <= 0
+                exhausted = kv_slots.pin_cap_pages - kv_slots.num_protected <= 0
             return self._lookup_reply(
                 t0,
                 hashes,
@@ -2250,16 +2377,32 @@ class PeerKVServicer:
             pinned_mamba: List[int] = []
             lease_id = ""
             try:
+                kv_slots = self._kv_anchor.slot_allocator
+                reserve_refusals = kv_slots.stats_pin_refused_reserve
                 count = self._pin_entries(
                     self._kv_anchor,
                     [e.kv_indices for e in entries],
                     [e.kv_gen for e in entries],
+                    demand_key=("kv", confirmed, hashes[confirmed - 1]),
                 )
                 pinned_kv = [e.kv_indices for e in entries[:count]]
                 full_pinned_pages = count
                 partial = confirmed - count
+                # This rank's KV pin reserve stopped the pin short of the
+                # confirmed prefix (other ranks may still pin all of it).
+                cut_by_kv_reserve = (
+                    partial > 0
+                    and kv_slots.stats_pin_refused_reserve > reserve_refusals
+                )
                 if not count:
-                    refused = "pin"
+                    refused = "kv_reserve" if cut_by_kv_reserve else "pin"
+                    return reply()
+                if cut_by_kv_reserve and kv_slots.dynamic:
+                    # Dynamic reserve: refuse instead of granting an endpoint
+                    # inside the cut prefix; the next agreement covers the
+                    # recorded demand and the reader's retry gets the whole
+                    # prefix. The finally block gives the partial pins back.
+                    refused = "kv_reserve"
                     return reply()
                 entries = entries[:count]
                 # Compute ALL-pool descriptors once. Only the small candidate
@@ -2372,13 +2515,29 @@ class PeerKVServicer:
                     if self._mamba_pool is not None:
                         # The recurrent state is valid only at its node's end:
                         # this endpoint needs the state published for its page.
+                        mamba_refusals = (
+                            self._mamba_slots.stats_pin_refused_reserve
+                            if self._mamba_slots is not None
+                            else 0
+                        )
                         slot, mamba_segments = self._mamba_pin_endpoint(
                             hashes[endpoint - 1]
                         )
                         if slot is None:
-                            refused = "no_mamba_endpoint"
+                            cut_by_mamba_reserve = self._mamba_refused_by_reserve(
+                                mamba_refusals
+                            )
+                            refused = (
+                                "mamba_reserve"
+                                if cut_by_mamba_reserve or self._mamba_reserve_full()
+                                else "no_mamba_endpoint"
+                            )
                             self._unpin([], pinned_swa, cool_s=0.0)
                             pinned_swa = []
+                            if cut_by_mamba_reserve and self._mamba_slots.dynamic:
+                                # Dynamic reserve: refuse instead of searching a
+                                # shorter endpoint; the reader retries.
+                                return reply()
                             continue
                         pinned_mamba = [slot]
                         tail_bytes += sum(n for _, n in mamba_segments)
@@ -2453,6 +2612,13 @@ class PeerKVServicer:
                     refused = "endpoint_changed"
                     break
                 else:
+                    if cut_by_kv_reserve and refused in (
+                        "no_mamba_endpoint",
+                        "no_complete_endpoint",
+                    ):
+                        # The search stopped at the shortened prefix; the
+                        # endpoints with a recurrent state lie beyond it.
+                        refused = "kv_reserve"
                     return reply()
             finally:
                 if lease_id:
@@ -2652,11 +2818,15 @@ class PeerKVServicer:
 
     @staticmethod
     def _pin_entries(
-        pool: Any, idx_tensors: List[Any], gens_lists: List[List[int]]
+        pool: Any,
+        idx_tensors: List[Any],
+        gens_lists: List[List[int]],
+        demand_key: Optional[object] = None,
     ) -> int:
         """Pin whole entry pages (each may span several allocator pages) as a
         prefix; a partially pinned trailing entry is unpinned again. Returns
-        the number of entry pages fully pinned."""
+        the number of entry pages fully pinned. ``demand_key``: see
+        PageSlotAllocator.try_pin (dynamic reserve)."""
         slots = pool.slot_allocator
         if not idx_tensors:
             return 0
@@ -2671,7 +2841,7 @@ class PeerKVServicer:
             flat_gens.extend(g)
             per_entry.append(n)
         with pool.lock:
-            k = slots.try_pin(torch.cat(idx_tensors), flat_gens)
+            k = slots.try_pin(torch.cat(idx_tensors), flat_gens, demand_key=demand_key)
             full = 0
             acc = 0
             for n in per_entry:

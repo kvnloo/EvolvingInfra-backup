@@ -25,6 +25,16 @@ import torch
 from decoupled_engine.srt.environ import envs
 
 
+_ACTIVE: Optional["LatticeDump"] = None
+
+
+def record_finished(req) -> None:
+    """A finished request's output ids (``outputs_<pid>.jsonl``), the tokens its lattices
+    are replayed against; no-op unless this rank records lattices."""
+    if _ACTIVE is not None:
+        _ACTIVE.record_output(req)
+
+
 class LatticeDump:
     @staticmethod
     def enabled() -> bool:
@@ -32,20 +42,33 @@ class LatticeDump:
 
     @classmethod
     def create(cls, device) -> Optional["LatticeDump"]:
+        global _ACTIVE
         if not cls.enabled():
             return None
         from decoupled_engine.srt.runtime_context import get_parallel
 
         if get_parallel().tp_rank != 0:
             return None
-        return cls(envs.SGLANG_PEAR_LATTICE_DUMP.get().strip())
+        _ACTIVE = cls(envs.SGLANG_PEAR_LATTICE_DUMP.get().strip())
+        return _ACTIVE
 
     def __init__(self, directory: str):
         os.makedirs(directory, exist_ok=True)
         self.path = os.path.join(directory, f"lattice_{os.getpid()}.jsonl")
         self.every = max(1, int(envs.SGLANG_PEAR_LATTICE_DUMP_EVERY.get()))
         self._f = open(self.path, "a", buffering=1 << 20)
+        self._out = open(
+            os.path.join(directory, f"outputs_{os.getpid()}.jsonl"), "a", buffering=1 << 16
+        )
         self._steps: dict = {}
+
+    def record_output(self, req) -> None:
+        self._steps.pop(req.rid, None)
+        self._out.write(
+            json.dumps({"rid": req.rid, "output_ids": list(req.output_ids)}, separators=(",", ":"))
+            + "\n"
+        )
+        self._out.flush()
 
     def record(self, *, batch, lattice: Optional[dict], bs: int, prefix_lens, anchors):
         if lattice is None or bs == 0:

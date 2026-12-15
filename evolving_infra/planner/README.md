@@ -53,16 +53,14 @@ dense weights in full; a mixture-of-experts layer reads only the experts that it
 Each of the $B$ running requests feeds $t_{\mathrm{fwd}}$ tokens into the iteration (the draft
 tokens under speculative decoding), and with each token selecting $k$ of $E$ routed experts, they
 select an expected fraction $\phi(B) = 1 - (1 - k/E)^{t_{\mathrm{fwd}} B}$ of them. Each running
-request also adds about the same time, for example to sample and to draft. A decode iteration on
-worker $n$ takes
+request also adds about the same time, for example to sample and to draft, and attention reads
+the KV of the $L$ context tokens of each request. A decode iteration on worker $n$ takes
 
-$$T^{\mathrm{iter}}_{\mathrm{D},n}(B) = d_{n,0} + d_{n,1}\,\phi(B) + d_{n,2}\, B .$$
+$$T^{\mathrm{iter}}_{\mathrm{D},n}(B) = d_{n,0} + d_{n,1}\,\phi(B) + d_{n,2}\, B + d_{n,3} \sum L .$$
 
-The model leaves out the context length: at 8 or more running requests it changes the iteration
-time by at most 7% on the models below. The planner reads $E$ and $k$ from `config.json` in the
-model directory that the engine's `/model_info` names (`n_routed_experts`, `num_experts_per_tok`)
-and $t_{\mathrm{fwd}}$ from the traces. A dense model reads all its weights at every iteration: it
-counts as $E = k = 1$, so $\phi(B) = 1$.
+The planner reads $E$ and $k$ from `config.json` in the model directory that the engine's
+`/model_info` names (`n_routed_experts`, `num_experts_per_tok`) and $t_{\mathrm{fwd}}$ from the
+traces. A dense model (no `n_routed_experts`) has no $\phi$ term.
 
 ### From iteration time to requests per second
 
@@ -127,29 +125,9 @@ $$g_i = \Theta(\mathcal{P}', \mathcal{D}'; \bar{w}_i, \bar{q}_i) - \Theta(\mathc
 
 A candidate qualifies when its mean gain exceeds two standard errors,
 $\bar{g} > 2\sigma_g/\sqrt{m}$ (`--switch-standard-errors`), so a burst that lasts a minute or
-two can fail this test. Its gain must also reach 2% of the mean current request rate
-(`--min-relative-gain`). The planner normally selects the largest qualifying mean gain and prefers
-fewer changes on ties. With `--prefill-preference-tolerance 0.05`, it ranks the current split and
-the qualifying alternatives by their mean requests per second across the slices. It chooses the
-most prefill workers among splits that reach at least 95% of the highest mean rate.
-A role change uses one compare-and-set update. After a lost reply the planner reads the router's
-assignment before proposing another change.
-
-With `--cache-placement-trace`, the planner pairs each router reservation with the selected prefill
-worker's terminal request record. It attributes the measured input and cached tokens to the physical
-prefill pool at admission. Predictions for that same pool use closed admission minutes with similar
-prompt lengths and concurrency. The router flag `--symmetric-pd-trace-session-moves` also records
-session identity. With this field the planner compares the count of distinct recent sessions on
-each worker, projecting sessions displaced from the candidate pool evenly across its workers.
-The predicted prefix changes both the uncached token count and causal attention work. The current
-split uses its measured workload. A candidate without comparable history initially uses that workload.
-
-After a confirmed prefill shrink the planner checks the latest 60 seconds at every router poll.
-It restores the preceding physical role map when the mean prefill-pending population exceeds
-the mean prefill-completed population, completed requests/s drop, and uncached tokens per
-completed request reach 1.5 times their pre-shrink level. Both populations count requests with
-a decode reservation that have yet to finish. A recovery waits for drains and old-role requests,
-uses one router compare-and-set, and starts a new decision period.
+two does not trigger a switch. The planner moves to the qualifying candidate with the largest
+$\bar{g}$ (with equal gains, the one that changes fewer workers) in one compare-and-set update
+of the router's roles. It never retries an update whose answer is lost.
 
 After a switch, the router drains the moved workers. The planner skips the samples until the
 drain is over and for 120 seconds after it (`--post-switch-exclusion-secs`), so the next decision
@@ -157,6 +135,30 @@ measures the new split; that decision comes a full period after the samples rest
 waits up to 5 seconds (`--transition-hold-max-secs`) while requests of a worker's old role are
 still running (it always waits for a drain), and is skipped when two router reads are more than 15 seconds apart
 (`--observation-gap-max-secs`).
+
+### Closed-loop decisions
+
+With `--closed-loop-population N`, $N$ robots each send their next request after the answer to
+their previous one, and a candidate is scored by the request rate $X$ that solves
+
+$$N = X \bigl(t_{\mathrm{fix}} + S/(1 - X/\mu) + s\, T_{\mathrm{D}}(B)\bigr), \qquad B = X s\, T_{\mathrm{D}}(B) / |\mathcal{D}|,$$
+
+with $\mu = \sum_{n\in\mathcal{P}} 1/S_n$, $S = |\mathcal{P}|/\mu$, $s$ the decode steps of a
+request, $T_{\mathrm{D}}$ the mean decode iteration time of the D workers at the measured context
+and $B$ at most the batch cap. $t_{\mathrm{fix}}$ is measured per request: from the previous turn's
+completion to P receive, plus from prefill end to D entry. The inputs come from the router's
+placement trace (`--placement-trace`) joined with the request traces: whether a request is the
+first turn of its session, stays on the P worker of its previous turn or moves to another, and
+its previous prompt, previous output and new tokens.
+
+$S_n$ follows from the P work at the candidate's P count. A P worker keeps the previous prompts of
+$R$ robots while the fullest of the $k$ P workers, $R\,\bar{L} + c_k \sqrt{R}\,\sigma_L$ tokens, fits
+its host KV tokens (`/server_info`); $\bar{L}$ and $\sigma_L$ are the prompt lengths of the minute
+with the longest mean prompt so far and $c_k$ the expected largest of $k$ standard normal values.
+With more robots per P worker, the excess share computes its previous prompt and output again;
+the rest restores them (the previous output always from its D worker). The GPU holds the measured
+share of a staying request's previous prompt at the current split. The slice-by-slice rule above
+then chooses the split.
 
 ## Model fit
 
@@ -194,8 +196,8 @@ The packages follow the data from the engines to a role change.
 | `planner_args.py` | Every launch parameter with its default (`PlannerArgs`); flags, `--config` file, checks |
 | `envs.py` | Environment variables for internals: HTTP timeouts, clock probe round trips |
 | `router_client.py`, `engine_client.py` | Router role API; engine `/server_info` and `/model_info` |
-| `observability/` | Per-host trace server (`trace_server.py`, command `serve-traces`) and the planner's copies of its traces (`trace_mirror.py`), host clock audit (`clock_sync.py`), prefill workers' restored-token counters (`restore_metrics.py`), frozen snapshot of the learning interval (`trace_snapshot.py`) |
+| `observability/` | Per-host trace server (`trace_server.py`, command `serve-traces`) and the planner's copies of its traces (`trace_mirror.py`), host clock audit (`clock_sync.py`), prefill workers' restored-token counters (`restore_metrics.py`), frozen snapshot of the learning interval (`trace_snapshot.py`), the placement trace joined with the request traces (`session_inputs.py`) |
 | `perf_model/` | Iteration loading (`step_trace.py`) and the least-squares fit (`step_fit.py`), prefill windows (`prefill_windows.py`), per-worker prefill and decode models (`worker_model.py`), the learning-end fit (`calibration.py`, command `fit`), the prefill workers' packing and restore ratio before each decision (`prefill_observation.py`), predeclared prefill shapes (`priors.py`, command `prior`) |
-| `policy/` | Completed workload, decode population and slices (`workload.py`), throughput of a role map (`capacity.py`), the switch rule (`split_policy.py`) |
+| `policy/` | Completed workload, decode population and slices (`workload.py`), throughput of a role map (`capacity.py`), P cache hits of a P count (`hit_model.py`), closed-loop request rate of a role map (`closed_loop.py`), the switch rule (`split_policy.py`) |
 | `managers/` | Main loop (`planner_manager.py`, command `control`), decision state: propose, apply, adopt (`split_controller.py`), end of the cold start (`cold_start.py`), holds while an earlier switch is still visible (`transition_guard.py`) |
 | `utils.py` | JSON files, HTTP without proxies, number checks |

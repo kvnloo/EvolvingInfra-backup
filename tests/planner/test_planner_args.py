@@ -46,7 +46,7 @@ def test_prior_of_vision_models_is_five_term_and_schemas_do_not_mix():
 def test_prior_resolution_requires_a_prior_and_rejects_unknown_changed_or_malformed_ones():
     with pytest.raises(ValueError, match="required"):
         priors.resolve_prior(None)
-    for name in ("dsv4-flash-h200-tp4", "glm52-gb300-tp4", "kimi-k26-gb300-tp4", "pear-qwen38-27b-h100-tp4"):
+    for name in ("dsv4-flash-h200-tp4", "glm52-gb300-tp4", "kimi-k26-gb300-tp4"):
         assert priors.resolve_prior(name) is PREFILL_SHAPE_PRIORS[name]
     inline = dict(coefficients=[0.1, 4e-5, 1.5e-10, 4e-7])
     assert priors.resolve_prior(inline) == inline
@@ -86,16 +86,6 @@ def test_flags_override_the_config_file_which_overrides_the_defaults(tmp_path):
     assert parse(["--prefill-shape-prior", "glm52-gb300-tp4"]).prefill_shape_prior == "glm52-gb300-tp4"
 
 
-def test_prefill_preference_config_and_limits(tmp_path):
-    config = tmp_path / "planner.json"
-    config.write_text(json.dumps(dict(DEPLOYMENT, prefill_preference_tolerance=.05)))
-    assert parse(["--config", str(config)]).check().prefill_preference_tolerance == .05
-    assert parse(["--config", str(config), "--prefill-preference-tolerance", "0"]).check().prefill_preference_tolerance == 0
-    for invalid in (-.1, 1., float("nan")):
-        with pytest.raises(ValueError, match="prefill-preference-tolerance"):
-            PlannerArgs(**DEPLOYMENT, prefill_preference_tolerance=invalid).check()
-
-
 def test_config_file_rejects_renamed_removed_and_unknown_keys(tmp_path):
     path = tmp_path / "planner.json"
     for given, match in ((dict(DEPLOYMENT, perod_s=300), "unknown keys.*perod_s"),
@@ -121,6 +111,11 @@ def test_checks_before_the_run_and_the_files_the_fit_reads():
         PlannerArgs(**DEPLOYMENT, decision_period_secs=200).check()
     with pytest.raises(ValueError, match="--slice-secs must be a finite positive"):
         PlannerArgs(**DEPLOYMENT, slice_secs=0).check()
+    with pytest.raises(ValueError, match="needs --placement-trace"):
+        PlannerArgs(**DEPLOYMENT, closed_loop_population=208).check()
+    with pytest.raises(ValueError, match="positive integer"):
+        PlannerArgs(**DEPLOYMENT, closed_loop_population=0, placement_trace="/run/placement.jsonl").check()
+    PlannerArgs(**DEPLOYMENT, closed_loop_population=208, placement_trace="/run/placement.jsonl").check()
 
 
 def test_cli_help_lists_every_command():

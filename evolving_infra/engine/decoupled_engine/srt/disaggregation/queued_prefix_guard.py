@@ -72,6 +72,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 QP_MODES = ("off", "pull", "all")
+# SGLANG_QUEUED_KV_PROTECT on a symmetric worker: ``all`` without a budget and
+# without pressure releases (a queued request's host KV stays until admission).
+STRICT_MODE = "strict"
 # Candidates re-matched per pass (each costs one radix match), as BWP.
 MAX_EXAMINE_PER_PASS = 16
 # A candidate that got no lock is examined again after this many passes.
@@ -104,6 +107,21 @@ def create_queued_prefix_guard(scheduler: Scheduler) -> Optional[QueuedPrefixGua
     None when ``--hicache-queued-prefix-protect`` is off (the scheduler is not
     read) and on a decode worker (P and D may share one launch config, so there
     it is logged as inactive). Every other unsupported setup is refused."""
+    from decoupled_engine.srt.environ import envs
+
+    if envs.SGLANG_QUEUED_KV_PROTECT.get():
+        problems = _unsupported_strict(scheduler)
+        if problems:
+            raise ValueError("SGLANG_QUEUED_KV_PROTECT requires " + ", ".join(problems))
+        page = int(getattr(scheduler.tree_cache, "page_size", 1) or 1)
+        return QueuedPrefixGuard(
+            scheduler,
+            mode=STRICT_MODE,
+            max_tokens=1 << 62,
+            max_fraction=1.0,
+            min_tokens=page,
+            ttl_s=float(envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()),
+        )
     mode = get_memory().hicache_queued_prefix_protect
     if mode == "off":
         return None
@@ -169,6 +187,34 @@ def _unsupported(scheduler: Scheduler, mode: str) -> List[str]:
     return problems
 
 
+def _unsupported_strict(scheduler: Scheduler) -> List[str]:
+    """SGLANG_QUEUED_KV_PROTECT: a symmetric worker of the unified cache with a
+    write-through host tier. A hybrid GDN model is supported: one host lock on a
+    node also keeps that node's recurrent state on host (Mamba component lock)."""
+    from decoupled_engine.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+    problems = []
+    if scheduler.disaggregation_mode != DisaggregationMode.SYMMETRIC:
+        problems.append("a symmetric worker")
+    if not scheduler.enable_hierarchical_cache:
+        problems.append("--enable-hierarchical-cache")
+    if not isinstance(scheduler.tree_cache, UnifiedRadixCache):
+        problems.append("the unified radix cache")
+    if get_memory().hicache_host_memory_mode != "cache":
+        problems.append("--hicache-host-memory-mode cache")
+    if get_memory().hicache_write_policy == "write_back":
+        problems.append("a write-through --hicache-write-policy")
+    if scheduler.is_hybrid_swa:
+        problems.append("no SWA (one host lock does not keep a trailing window)")
+    if get_parallel().pp_size != 1:
+        problems.append("pp_size == 1")
+    if get_parallel().attn_cp_size != 1:
+        problems.append("attn_cp_size == 1")
+    if scheduler.attn_dp_enabled:
+        problems.append("no DP attention")
+    return problems
+
+
 class QueuedPrefixGuard:
     """Host locks on the cached prefixes of queued PD prefill requests."""
 
@@ -189,7 +235,7 @@ class QueuedPrefixGuard:
         self.ttl_s = float(ttl_s)
         usable = self._host_usable_tokens()
         self.budget = int(max_tokens)
-        if usable is not None:
+        if usable is not None and mode != STRICT_MODE:
             self.budget = min(self.budget, int(max_fraction * usable))
         # rid -> the request's one lock, in grant order.
         self.locks: Dict[str, _Lock] = {}
@@ -218,10 +264,13 @@ class QueuedPrefixGuard:
     # ------------------------------------------------------------ hooks
     def on_arrival(self, req: Req) -> None:
         """PD prefill arrival, after the arrival pull (or its (b1) deferral):
-        number the request; with ``all``, lock its local prefix (S-ARRIVE)."""
-        self._seq += 1
-        req.qp_seq = self._seq
-        if self.mode != "all":
+        number the request; with ``all`` (or ``strict``), lock its local prefix
+        (S-ARRIVE). A symmetric P-leg that leaves the export hold arrives again:
+        it keeps its number."""
+        if getattr(req, "qp_seq", None) is None:
+            self._seq += 1
+            req.qp_seq = self._seq
+        if self.mode not in ("all", STRICT_MODE):
             return
         # The arrival pull path matched a hinted request already; match the
         # others here (hint-less requests on the hint-only backend, (b1)
@@ -251,31 +300,45 @@ class QueuedPrefixGuard:
             self._unlock(old)
             self.stats["reanchored"] += 1
 
+    def _queued_reqs(self) -> List[Req]:
+        """Every queued request: the waiting queue plus the PD prefill bootstrap
+        queue, or a symmetric worker's held exports."""
+        s = self.scheduler
+        reqs = list(s.waiting_queue)
+        if s.disaggregation_mode == DisaggregationMode.PREFILL:
+            reqs.extend(s.disagg_prefill_bootstrap_queue.queue)
+        elif s.disaggregation_mode == DisaggregationMode.SYMMETRIC:
+            table = getattr(s, "export_table", None)
+            if table is not None:
+                reqs.extend(table.held_reqs())
+        return reqs
+
     def step(self, batch: Optional[ScheduleBatch]) -> None:
         """Once per pass, after batch formation (next to the BWP step)."""
         self._pass += 1
-        s = self.scheduler
-        boot = s.disagg_prefill_bootstrap_queue.queue
+        queued_reqs = self._queued_reqs()
         admitted = {id(r) for r in batch.reqs} if batch is not None else set()
-        queued = {id(r) for r in boot}
-        queued.update(id(r) for r in s.waiting_queue)
+        queued = {id(r) for r in queued_reqs}
         for lock in sorted(self.locks.values(), key=lambda lk: lk.seq):
             if id(lock.req) in admitted:
                 self._release(lock, "admitted")
             elif id(lock.req) not in queued:
                 self._release(lock, "gone")
         if self._retry or self._no_arrive:
-            live = {r.rid for r in boot}
-            live.update(r.rid for r in s.waiting_queue)
+            live = {r.rid for r in queued_reqs}
             for table in (self._retry, self._no_arrive):
                 for rid in [rid for rid in table if rid not in live]:
                     del table[rid]
         if self.ttl_s > 0 and self.locks and self._pass % TTL_CHECK_EVERY_PASSES == 0:
             self._release_expired()
-        while self.locked_tokens > self.budget and self.locks:
+        strict = self.mode == STRICT_MODE
+        while not strict and self.locked_tokens > self.budget and self.locks:
             self._release(max(self.locks.values(), key=lambda lk: lk.seq), "budget")
-        if self.mode == "all" and self.budget - self.locked_tokens >= self.min_tokens:
-            self._examine_candidates(boot)
+        if (
+            self.mode in ("all", STRICT_MODE)
+            and self.budget - self.locked_tokens >= self.min_tokens
+        ):
+            self._examine_candidates(queued_reqs)
         if self._log and time.monotonic() - self._last_summary >= SUMMARY_INTERVAL_S:
             self._log_summary()
 
@@ -283,7 +346,12 @@ class QueuedPrefixGuard:
         self, num_tokens: int, freed: int, exclude_rid: Optional[str], component_type
     ) -> int:
         """Called by ``evict_host`` when it freed less than ``num_tokens``:
-        release the newest locks and evict again. Returns the tokens freed."""
+        release the newest locks and evict again. Returns the tokens freed.
+        ``strict`` never releases a lock: the caller's allocation fails and the
+        pull waits for room (UnifiedRadixCache.storage_space_waits)."""
+        if self.mode == STRICT_MODE:
+            self.stats["pressure_short_events"] += 1
+            return freed
         limit = PRESSURE_RELEASE_FACTOR * (num_tokens - freed)
         released = 0
         while freed < num_tokens and released < limit:
@@ -340,11 +408,7 @@ class QueuedPrefixGuard:
             return None
 
     def _find_queued(self, rid: str) -> Optional[Req]:
-        s = self.scheduler
-        for req in s.waiting_queue:
-            if req.rid == rid:
-                return req
-        for req in s.disagg_prefill_bootstrap_queue.queue:
+        for req in self._queued_reqs():
             if req.rid == rid:
                 return req
         return None
@@ -396,18 +460,15 @@ class QueuedPrefixGuard:
         if node is None or cost < self.min_tokens:
             self.stats["skip_short"] += 1
             return
-        if self.locked_tokens + cost > self.budget:
+        if self.mode != STRICT_MODE and self.locked_tokens + cost > self.budget:
             self.stats["skip_budget"] += 1
             self.stats["skip_budget_tokens"] += cost
             return
         self._grant(req, node.id, cost, "arrive")
         del self._retry[rid]
 
-    def _examine_candidates(self, boot) -> None:
-        s = self.scheduler
-        queued = sorted(
-            [*s.waiting_queue, *boot], key=lambda r: getattr(r, "qp_seq", 0)
-        )
+    def _examine_candidates(self, queued_reqs) -> None:
+        queued = sorted(queued_reqs, key=lambda r: getattr(r, "qp_seq", 0) or 0)
         examined = 0
         for req in queued:
             if examined >= MAX_EXAMINE_PER_PASS:

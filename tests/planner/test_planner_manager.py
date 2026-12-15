@@ -23,7 +23,8 @@ WORKERS = [dict(node=f"node{i}", idx=i, name=f"w{i}", host=0, ip="10.0.0.1", url
                 trace_url="http://10.0.0.1:18500", initial_role="prefill" if i < 2 else "decode") for i in range(4)]
 URLS = [w["url"] for w in WORKERS]
 P_MODEL = dict(coefficients=[0.09, 4.3e-5, 1.5e-10, 4e-7], tokens_per_step=4000., restored_per_cached_token=.3)
-D_MODEL = dict(coefficients=[0.009, 7e-4, 0.011], draft_tokens=6, batch_support=list(range(1, 257)))
+D_MODEL = dict(coefficients=[0.009, 7e-4, 0.011], feature_schema=['steps', 'requests', 'expert_fraction'],
+               draft_tokens=6, batch_support=list(range(1, 257)))
 REPORT = dict(experts=256, top_k=6, fit_failures={},
               workers={w["node"]: dict(prefill=dict(origin="measured", models=[P_MODEL]),
                                        decode=dict(origin="measured", models=[D_MODEL]),

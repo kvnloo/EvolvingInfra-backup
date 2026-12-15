@@ -47,19 +47,6 @@ PREFILL_SHAPE_PRIORS = {
         "method": "coordinate-wise median of the measured per_node_five_term_nnls prefill models",
         "scope": "Predeclared shape only for unidentifiable five-term fits; learn one current-worker multiplier",
     },
-    # One measured five-term NNLS fit: Qwen3.8-27B-PEAR (BF16; 48 GDN and 16 full-attention layers; images)
-    # with the DFlash2 drafter at TP4 on H100, the P worker of a 1P1D under the PEAR robot replay (36 robots,
-    # prompts with two camera frames), minutes 0-30 in 28 windows of 60 s. Held out (the last 8 windows
-    # against the fit on the first 20): total error 8.0 %, mean 8.0 %, p95 10.2 %. The step, new-token and
-    # restore terms are 0: in this workload the new tokens grow almost in step with the images, so the vision
-    # FLOPs stand in for the new-token cost. The shape fits only prompts like the calibration workload's; it
-    # underestimates turns with many new tokens and few images, such as a turn whose previous output P
-    # recomputes because the D->P return had not landed.
-    "pear-qwen38-27b-h100-tp4": {
-        "coefficients": [0.0, 0.0, 5.905928122249627e-10, 0.0, 4.5252351166425704e-14],
-        "method": "the measured per_node_five_term_nnls prefill model of one worker",
-        "scope": "Predeclared shape only for unidentifiable five-term fits; learn one current-worker multiplier",
-    },
 }
 MEASURED_METHODS = ("per_node_four_term_nnls", "per_node_five_term_nnls")
 

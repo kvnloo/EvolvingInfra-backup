@@ -6,7 +6,7 @@ import math
 import numpy as np
 
 from evolving_infra.planner.perf_model.step_fit import chronological, fit_steps, prefill_feature_schema, split_time
-from evolving_infra.planner.perf_model.step_trace import consecutive_step_windows, decode_features
+from evolving_infra.planner.perf_model.step_trace import consecutive_step_windows, decode_features, decode_schema
 
 
 def fit_prefill_scale(windows, *, split_time, reference_coefficients, window_secs=60.):
@@ -83,8 +83,9 @@ def fit_prefill(windows, *, split_time, window_secs=60.):
 def fit_decode(rows, *, start, end, experts, top_k):
     """Eight consecutive launch intervals; never join across idle/missing steps.
 
-    The three paper terms are retained. Context-dependent residuals and EAGLE
-    acceptance remain limitations; the latter is measured independently per node.
+    The terms are a constant, the requests, the expert fraction (models with routed experts; `experts` None for
+    a dense model) and the batch's context tokens (perf_model.step_trace.decode_features). Acceptance is
+    measured per node.
     """
     usable = [r for r in rows if r['mode'] in ('decode', 'target_verify')
               and r.get('launch_bs', 0) > 0 and r.get('busy_interval_s', 0)
@@ -106,7 +107,7 @@ def fit_decode(rows, *, start, end, experts, top_k):
     fit = fit_steps([w['features'] for w in windows],
                     [w['busy_interval_s'] for w in windows], train_samples=train)
     fit['legacy_thresholds_passed'] = fit.pop('passed')
-    fit['feature_schema'] = ['steps', 'requests', 'expert_fraction']
+    fit['feature_schema'] = decode_schema(experts)
     fit['step_coverage'] = len(windows) * 8 / len(usable)
     fit['batch_support'] = sorted({r['launch_bs'] for r in usable})
     fit['draft_tokens'] = draft.pop()

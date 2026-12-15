@@ -98,6 +98,8 @@ _CALIB_TABLES: Dict[str, torch.Tensor] = {}
 def calib_module():
     if os.environ.get("PEAR_STUDY_CALIBRATION") == "OfficialFit":
         return importlib.import_module("decoupled_engine.srt.speculative.pear_tree_calib_official")
+    if os.environ.get("PEAR_STUDY_CALIBRATION") == "ReplayFit":
+        return importlib.import_module("decoupled_engine.srt.speculative.pear_tree_calib_replay")
     return importlib.import_module(
         "decoupled_engine.srt.speculative.pear_tree_calib"
     )

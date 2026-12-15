@@ -50,14 +50,19 @@ RUN FI=$(pip show flashinfer_python | awk '/^Version/{print $2}') \
 # Mooncake transfer engine rebuilt with the polling-only RDMA patch (opt-in via MC_RDMA_POLLING_ONLY=1),
 # the read fence (a failed synchronous batch returns -2 only once none of its transfers is still
 # moving data, so the reader may reuse its pages; a batch that still moves data when it returns -1
-# is kept, never freed, for the reader to poll and free once its transfers ended) and, with
-# MOONCAKE_USE_EFA=ON, the AWS EFA transport. The EFA transport links libfabric.so.1: the
+# is kept, never freed, for the reader to poll and free once its transfers ended), the EFA post
+# limit (a post that libfabric refuses with FI_EAGAIN for 30 s fails, and the peer handle is
+# dropped so that the next transfer redoes the handshake), the EFA peer records (no peer address
+# is removed from libfabric's address vector, and a handshake does not hold the endpoint lock
+# across its RPC) and, with MOONCAKE_USE_EFA=ON, the AWS EFA transport. The EFA transport links libfabric.so.1: the
 # distro libfabric-dev provides the headers and the link-time library; on an EFA host the AWS
 # installation (/opt/amazon/efa/lib, first on LD_LIBRARY_PATH) is loaded instead. Its engine.so
 # replaces the pip wheel's; the wheel's store module is disabled because the rebuilt engine is built
 # without the store.
 COPY docker/patches/mooncake-rdma-polling-only.patch /opt/mooncake/rdma-polling-only.patch
 COPY docker/patches/mooncake-sync-read-fence.patch /opt/mooncake/sync-read-fence.patch
+COPY docker/patches/mooncake-efa-eagain-limit.patch /opt/mooncake/efa-eagain-limit.patch
+COPY docker/patches/mooncake-efa-peer-records.patch /opt/mooncake/efa-peer-records.patch
 RUN if [ "${MOONCAKE_USE_EFA}" = ON ]; then \
       apt-get update && apt-get install -y --no-install-recommends libfabric-dev \
       && rm -rf /var/lib/apt/lists/*; \
@@ -67,6 +72,8 @@ RUN if [ "${MOONCAKE_USE_EFA}" = ON ]; then \
  && git submodule update --init --depth 1 extern/pybind11 \
  && git apply /opt/mooncake/rdma-polling-only.patch \
  && git apply /opt/mooncake/sync-read-fence.patch \
+ && git apply /opt/mooncake/efa-eagain-limit.patch \
+ && git apply /opt/mooncake/efa-peer-records.patch \
  && mkdir build && cd build \
  && cmake -G Ninja .. -DCMAKE_BUILD_TYPE=Release -DUSE_CUDA=ON -DWITH_STORE=OFF \
       -DWITH_P2P_STORE=OFF -DWITH_EP=OFF -DWITH_STORE_RUST=OFF -DUSE_ETCD=OFF -DUSE_HTTP=OFF \

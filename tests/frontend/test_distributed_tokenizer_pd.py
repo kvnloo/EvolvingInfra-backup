@@ -44,7 +44,8 @@ QWEN_PROCESSOR = {"patch_size": 16, "merge_size": 2, "temporal_patch_size": 2,
 @asynccontextmanager
 async def harness(prefill=None, decode=None, callback=None, token_count=19, callback_http=None,
                   outbox_max_plans=1024, abort_http=None, router=None,
-                  image_config=None, public_url=None, tokens=None, tokenized=None):
+                  image_config=None, public_url=None, tokens=None, tokenized=None,
+                  p_image_dedup=False):
     seen, events = [], []
 
     async def tokenize(req):
@@ -88,7 +89,7 @@ async def harness(prefill=None, decode=None, callback=None, token_count=19, call
             targets={base + "/p/generate": "test", base + "/d/generate": "test"},
             callback_targets=[base + "/events"], context_length=max(token_count + 10, 4096),
             callback_outbox_max_plans=outbox_max_plans,
-            image_config=image_config, public_url=public_url,
+            image_config=image_config, public_url=public_url, p_image_dedup=p_image_dedup,
         )
         service = TokenizerService(settings, reference_hash)
         async with service.lifespan(service.app):

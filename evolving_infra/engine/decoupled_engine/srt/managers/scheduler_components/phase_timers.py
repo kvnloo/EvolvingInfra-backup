@@ -294,6 +294,71 @@ class _Span:
 
 _NULL_SPAN = contextlib.nullcontext()
 
+# torch.distributed collectives the scheduler runs on CPU (gloo) groups.
+_TENSOR_COLLECTIVES = ("all_reduce", "broadcast", "all_gather")
+_OBJECT_COLLECTIVES = (
+    "barrier",
+    "all_gather_object",
+    "broadcast_object_list",
+    "gather_object",
+    "scatter_object_list",
+)
+
+
+def _on_gpu(args, kwargs) -> bool:
+    import torch
+
+    for x in (*args, *kwargs.values()):
+        if isinstance(x, (list, tuple)) and x:
+            x = x[0]
+        if isinstance(x, torch.Tensor):
+            return x.device.type != "cpu"
+    return False
+
+
+def _callers(depth: int = 2) -> str:
+    """The innermost ``depth`` function names outside torch that led to this call."""
+    names = []
+    frame = sys._getframe(2)
+    while frame is not None and len(names) < depth:
+        if f"{os.sep}torch{os.sep}" not in frame.f_code.co_filename:
+            names.append(frame.f_code.co_name)
+        frame = frame.f_back
+    return "<".join(names)
+
+
+def install_collective_timers(*, timers: Optional[PhaseTimers] = None) -> None:
+    """With the phase timers: time every torch.distributed collective on CPU tensors, and every
+    object collective, as phase ``gloo.<function>@<caller><<its caller>`` (the scheduler's gloo
+    votes and broadcasts; the two innermost callers outside torch name the call site).
+    Collectives on GPU tensors are not timed. No-op when the timers are off at process start.
+    Callers resolve ``torch.distributed.<function>`` at call time; torch's own object
+    collectives call its internal functions, so their tensor steps are not counted twice."""
+    t = PHASES if timers is None else timers
+    if not t.enabled and not t.window_path:
+        return
+    import torch.distributed as dist
+
+    def wrap(fn, label, tensor_args):
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            if not t.enabled or (tensor_args and _on_gpu(args, kwargs)):
+                return fn(*args, **kwargs)
+            site = f"{label}@{_callers()}"
+            t0 = time.perf_counter()
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                t.stop(site, t0)
+
+        wrapper._sched_phase_timed = True
+        return wrapper
+
+    for name in _TENSOR_COLLECTIVES + _OBJECT_COLLECTIVES:
+        fn = getattr(dist, name, None)
+        if fn is not None and not getattr(fn, "_sched_phase_timed", False):
+            setattr(dist, name, wrap(fn, f"gloo.{name}", name in _TENSOR_COLLECTIVES))
+
 
 def phase(name: str, *, timers: Optional[PhaseTimers] = None):
     """``with phase("name"):`` times the block; a shared null context when
@@ -495,3 +560,88 @@ def sync_debug_site(name: str, *, debug: Optional[SyncDebug] = None) -> Callable
         return wrapper
 
     return deco
+
+
+def _frame_text(frame, limit: int = 40) -> str:
+    """Innermost-first 'file.py:line func' entries of a frame chain, joined by ' <- '."""
+    items = []
+    while frame is not None and len(items) < limit:
+        code = frame.f_code
+        items.append(f"{os.path.basename(code.co_filename)}:{frame.f_lineno} {code.co_name}")
+        frame = frame.f_back
+    return " <- ".join(items)
+
+
+class LoopStallSampler:
+    """SGLANG_SCHED_STALL_TRACEBACK_S: find where a long scheduler loop pass spends its time.
+
+    The loop calls ``tick()`` at the start of every pass. A daemon thread wakes every
+    POLL_S seconds; once the current pass has lasted ``threshold_s``, it logs the scheduler
+    thread's Python stack as one line, and again whenever that stack changes while the pass
+    lasts (at most MAX_LINES_PER_PASS lines). It also logs, once per long pass, the innermost
+    frame of every other thread. The stacks come from ``sys._current_frames()``, which the
+    sampler calls holding the GIL, so it reads no frame that another thread is changing. A
+    sampler wake-up more than LATE_LOG_S late (some thread held the GIL that long) is logged.
+    ``tick()`` logs the length of a pass that reached the threshold.
+    """
+
+    POLL_S = 0.25
+    LATE_LOG_S = 1.0
+    MAX_LINES_PER_PASS = 40
+
+    def __init__(self, threshold_s: float) -> None:
+        self.threshold_s = float(threshold_s)
+        self._ident = threading.get_ident()
+        # (pass number, start time); replaced as one tuple so the sampler reads a consistent pair.
+        self._pass = (0, time.monotonic())
+        threading.Thread(target=self._run, name="sched-stall-sampler", daemon=True).start()
+
+    def tick(self) -> None:
+        now = time.monotonic()
+        n, start = self._pass
+        if now - start >= self.threshold_s:
+            logger.warning("Scheduler stall: loop pass %d lasted %.3f s", n, now - start)
+        self._pass = (n + 1, now)
+
+    def _run(self) -> None:
+        cur_pass, last_stack, lines = -1, None, 0
+        while True:
+            t0 = time.monotonic()
+            time.sleep(self.POLL_S)
+            now = time.monotonic()
+            late = now - t0 - self.POLL_S
+            if late > self.LATE_LOG_S:
+                logger.warning("Scheduler stall: sampler woke %.3f s late", late)
+            n, start = self._pass
+            age = now - start
+            if age < self.threshold_s:
+                continue
+            frames = sys._current_frames()
+            main = frames.get(self._ident)
+            stack = _frame_text(main) if main is not None else "<no frame>"
+            first = n != cur_pass
+            if first:
+                cur_pass, last_stack, lines = n, None, 0
+                names = {t.ident: t.name for t in threading.enumerate()}
+                others = "; ".join(
+                    f"{names.get(ident, ident)}: {_frame_text(f, limit=1)}"
+                    for ident, f in frames.items()
+                    if ident != self._ident
+                )
+            del frames, main
+            if stack != last_stack and lines < self.MAX_LINES_PER_PASS:
+                last_stack = stack
+                lines += 1
+                logger.warning(
+                    "Scheduler stall: loop pass %d at %.2f s, scheduler thread: %s",
+                    n,
+                    age,
+                    stack[:3500],
+                )
+            if first:
+                logger.warning(
+                    "Scheduler stall: loop pass %d at %.2f s, other threads: %s",
+                    n,
+                    age,
+                    others[:3500],
+                )

@@ -338,6 +338,50 @@ def test_packed_layout_maps_rows_both_ways():
     assert d2p.tolist() == [0, 1, 2, -1, 3, -1, -1, -1, 4, 5, 6, 7]
 
 
+def test_a_packed_verify_graph_writes_its_logits_into_the_shared_buffer():
+    import types
+
+    from decoupled_engine.srt.environ import envs
+    from decoupled_engine.srt.layers.logits_processor import LogitsProcessor
+    from decoupled_engine.srt.speculative import pear_verify_budget as vb
+
+    shared = torch.zeros((16, 10), dtype=torch.bfloat16)  # the verify graphs' shared logits
+    forward_batch = types.SimpleNamespace(
+        forward_mode=types.SimpleNamespace(is_target_verify=lambda: True),
+        batch_size=2,
+        input_ids=torch.arange(8),
+        positions=torch.arange(8),
+        out_cache_loc=torch.arange(8),
+        mrope_positions=None,
+        next_token_logits_buffer=shared[:8],  # bs * N dense rows
+        spec_info=types.SimpleNamespace(),
+    )
+    runner = types.SimpleNamespace(model_runner=types.SimpleNamespace(is_draft_worker=False))
+    with envs.SGLANG_PEAR_VERIFY_BUDGET.override("8:x2"):
+        vb.budget_table.cache_clear()
+        try:
+            packer = vb.TreePacker(4, "cpu")
+            # The capture layout of bs 2 with 4 of its 8 rows (built on the GPU in serving).
+            packer.p2d[2], packer.qo[2] = torch.tensor([0, 1, 4, 5]), torch.tensor([0, 2, 4])
+            for _ in range(2):  # warmup, then capture
+                packer.head_hook(runner, forward_batch)
+        finally:
+            vb.budget_table.cache_clear()
+    assert forward_batch.input_ids.tolist() == [0, 1, 4, 5]
+    lp = LogitsProcessor.__new__(LogitsProcessor)
+    lp.__dict__.update(vocab_size=10, _pear_direct_logits=False, final_logit_softcapping=None)
+    logits = torch.randn(4, 10).to(torch.bfloat16)  # the packed rows' gathered logits
+    out = lp._copy_logits_to_buffer(
+        logits,
+        types.SimpleNamespace(
+            next_token_logits_buffer=forward_batch.next_token_logits_buffer,
+            forward_mode=forward_batch.forward_mode,
+        ),
+    )
+    assert out.data_ptr() == shared.data_ptr() and out.dtype == torch.bfloat16
+    assert torch.equal(out, logits)
+
+
 # ------------------------------------------------------------------ kernel B slot owners
 def test_slot_owners_report_changed_owners_only():
     from decoupled_engine.srt.speculative.pear_tree_backend import SlotOwners

@@ -15,10 +15,12 @@ limitations under the License.
 """
 
 
+import functools
 import logging
 import threading
 import time
 import uuid
+import zlib
 from dataclasses import dataclass
 from queue import Empty, Queue
 from typing import TYPE_CHECKING, Any, Callable, List, NamedTuple, Optional
@@ -63,6 +65,18 @@ def _lookup_aware_hold() -> bool:
     from decoupled_engine.srt.environ import envs
 
     return bool(envs.SGLANG_JIT_PULL_LOOKUP_AWARE_HOLD.get())
+
+
+@functools.lru_cache(maxsize=1)
+def _prefetch_fault_spec() -> Optional[tuple[int, int, float]]:
+    """SGLANG_DEBUG_PREFETCH_FAULT as (rank, every, sleep_s), or None."""
+    from decoupled_engine.srt.environ import envs
+
+    spec = envs.SGLANG_DEBUG_PREFETCH_FAULT.get()
+    if not spec:
+        return None
+    rank, every, sleep_s = spec.split(",")
+    return int(rank), int(every), float(sleep_s)
 
 
 def _stream_capturing(stream) -> bool:
@@ -863,6 +877,13 @@ class HiCacheController:
         self.pp_group = pp_group
         self.prefetch_hits_sync_groups: List[torch.distributed.ProcessGroup] = []
         self.prefetch_completion_sync_groups: List[torch.distributed.ProcessGroup] = []
+        # SGLANG_PREFETCH_SMALL_LANE_PAGES: prefetches of at most this many pages
+        # read on a second IO thread whose acknowledgements are reduced on their
+        # own Gloo group and queued separately (0: one IO lane). Set at attach.
+        self.small_lane_pages = 0
+        self.prefetch_completion_sync_groups_small: List[torch.distributed.ProcessGroup] = []
+        # Prefetches handed to the main and the small IO lane (logs).
+        self.prefetch_io_lane_ops = [0, 0]
         self.mem_pool_device_allocator = token_to_kv_pool_allocator
         mem_pool_device = token_to_kv_pool_allocator.get_kvcache()
         from decoupled_engine.srt.mem_cache.memory_pool import HybridLinearKVPool
@@ -898,6 +919,10 @@ class HiCacheController:
         self.ack_prefetch_queue = Queue[PrefetchAck]()
         self.ack_backup_queue: Optional[Queue[StorageOperation]] = None
         self.host_mem_release_queue: Optional[Queue[torch.Tensor]] = None
+        # The small-prefetch lane's IO, sync and acknowledgement queues.
+        self.prefetch_buffer_small: Optional[Queue[PrefetchOperation]] = None
+        self.prefetch_sync_queue_small: Optional[Queue[PrefetchAck]] = None
+        self.ack_prefetch_queue_small = Queue[PrefetchAck]()
 
         self.device = self.mem_pool_device.device
         self.transfer_layer_id_max = self.mem_pool_device.layer_num
@@ -1019,11 +1044,23 @@ class HiCacheController:
         self.ack_prefetch_queue = Queue()
         self.ack_backup_queue = Queue()
         self.host_mem_release_queue = Queue()
+        self.prefetch_buffer_small = Queue()
+        self.prefetch_sync_queue_small = Queue()
+        self.ack_prefetch_queue_small = Queue()
 
         self.prefetch_thread.start()
         self.prefetch_io_aux_thread.start()
         self.prefetch_sync_thread.start()
         self.backup_thread.start()
+        if self.small_lane_pages > 0:
+            self.prefetch_io_small_thread = threading.Thread(
+                target=self.prefetch_io_aux_func, args=(1,), daemon=True
+            )
+            self.prefetch_sync_small_thread = threading.Thread(
+                target=self.prefetch_sync_thread_func, args=(1,), daemon=True
+            )
+            self.prefetch_io_small_thread.start()
+            self.prefetch_sync_small_thread.start()
 
     def _stop_storage_threads(self):
         """Stop storage prefetch/backup threads and drain internal queues.
@@ -1047,6 +1084,10 @@ class HiCacheController:
                 self.prefetch_buffer.put_nowait(None)
             if hasattr(self, "prefetch_sync_queue"):
                 self.prefetch_sync_queue.put_nowait(None)
+            if getattr(self, "prefetch_buffer_small", None) is not None:
+                self.prefetch_buffer_small.put_nowait(None)
+            if getattr(self, "prefetch_sync_queue_small", None) is not None:
+                self.prefetch_sync_queue_small.put_nowait(None)
         except Exception:
             pass
 
@@ -1060,6 +1101,10 @@ class HiCacheController:
             threads.append(self.prefetch_io_aux_thread)
         if hasattr(self, "prefetch_sync_thread"):
             threads.append(self.prefetch_sync_thread)
+        if hasattr(self, "prefetch_io_small_thread"):
+            threads.append(self.prefetch_io_small_thread)
+        if hasattr(self, "prefetch_sync_small_thread"):
+            threads.append(self.prefetch_sync_small_thread)
 
         for t in threads:
             try:
@@ -1192,6 +1237,13 @@ class HiCacheController:
             # from other collectives and consistent across CPxTP participants.
             self.prefetch_hits_sync_groups = self._create_sync_groups()
             self.prefetch_completion_sync_groups = self._create_sync_groups()
+            # The small-prefetch lane reduces its acknowledgements on its own
+            # groups (created on every rank in this order: same configuration).
+            from decoupled_engine.srt.environ import envs
+
+            self.small_lane_pages = max(0, envs.SGLANG_PREFETCH_SMALL_LANE_PAGES.get())
+            if self.small_lane_pages > 0:
+                self.prefetch_completion_sync_groups_small = self._create_sync_groups()
 
             # Select the get and set functions
             self.page_get_func = self._generic_page_get
@@ -1228,8 +1280,11 @@ class HiCacheController:
                 pass
             self._destroy_sync_groups(self.prefetch_hits_sync_groups)
             self._destroy_sync_groups(self.prefetch_completion_sync_groups)
+            self._destroy_sync_groups(self.prefetch_completion_sync_groups_small)
             self.prefetch_hits_sync_groups = []
             self.prefetch_completion_sync_groups = []
+            self.prefetch_completion_sync_groups_small = []
+            self.small_lane_pages = 0
             try:
                 if (
                     hasattr(self, "storage_backend")
@@ -1268,10 +1323,14 @@ class HiCacheController:
 
         # Best-effort destroy process groups created for storage ops.
         self._destroy_sync_groups(
-            self.prefetch_hits_sync_groups + self.prefetch_completion_sync_groups
+            self.prefetch_hits_sync_groups
+            + self.prefetch_completion_sync_groups
+            + self.prefetch_completion_sync_groups_small
         )
         self.prefetch_hits_sync_groups = []
         self.prefetch_completion_sync_groups = []
+        self.prefetch_completion_sync_groups_small = []
+        self.small_lane_pages = 0
 
         # Best-effort close (some backends rely on GC/destructor).
         try:
@@ -1381,6 +1440,9 @@ class HiCacheController:
             self.ack_prefetch_queue.queue.clear()
             self.ack_backup_queue.queue.clear()
             self.host_mem_release_queue.queue.clear()
+            self.prefetch_buffer_small.queue.clear()
+            self.prefetch_sync_queue_small.queue.clear()
+            self.ack_prefetch_queue_small.queue.clear()
             self.prefetch_tokens_occupied = 0
 
         self.storage_stop_event.clear()
@@ -1397,10 +1459,37 @@ class HiCacheController:
         """Return queued plus actively executing storage operations."""
         return {
             "prefetch_query": self._queue_unfinished_tasks(self.prefetch_queue),
-            "prefetch_io": self._queue_unfinished_tasks(self.prefetch_buffer),
-            "prefetch_sync": self._queue_unfinished_tasks(self.prefetch_sync_queue),
+            "prefetch_io": self._queue_unfinished_tasks(self.prefetch_buffer)
+            + self._queue_unfinished_tasks(self.prefetch_buffer_small),
+            "prefetch_sync": self._queue_unfinished_tasks(self.prefetch_sync_queue)
+            + self._queue_unfinished_tasks(self.prefetch_sync_queue_small),
             "backup_io": self._queue_unfinished_tasks(self.backup_queue),
         }
+
+    def enqueue_prefetch_io(self, operation: PrefetchOperation) -> None:
+        """Hand an allocated prefetch to its IO lane (scheduler thread). A
+        prefetch of at most ``small_lane_pages`` pages goes to the small lane;
+        the page count is rank-agreed, so every rank picks the same lane and
+        each lane's acknowledgements pair up in the same order on every rank."""
+        pages = len(operation.hash_value)
+        lane = 1 if 0 < pages <= self.small_lane_pages else 0
+        operation.io_lane = lane
+        ops = getattr(self, "prefetch_io_lane_ops", None)
+        if ops is not None:
+            ops[lane] += 1
+        (self.prefetch_buffer_small if lane else self.prefetch_buffer).put(operation)
+
+    def _prefetch_sync_queue_of(self, operation) -> Queue:
+        """The sync queue of the operation's IO lane."""
+        if getattr(operation, "io_lane", 0):
+            return self.prefetch_sync_queue_small
+        return self.prefetch_sync_queue
+
+    def _prefetch_completion_groups_of(self, operation) -> List:
+        """The Gloo groups that reduce the acknowledgements of the operation's lane."""
+        if getattr(operation, "io_lane", 0):
+            return self.prefetch_completion_sync_groups_small
+        return self.prefetch_completion_sync_groups
 
     def has_inflight_device_transfers(self) -> bool:
         """Whether queued or unacknowledged L2 transfers still use device rows."""
@@ -2131,7 +2220,7 @@ class HiCacheController:
                 completed_tokens=completed_pages * self.page_size,
                 operation=operation,
             )
-            self.prefetch_sync_queue.put(ack)
+            self._prefetch_sync_queue_of(operation).put(ack)
         return completed_pages
 
     def _page_transfer_kv_batch(
@@ -2153,6 +2242,23 @@ class HiCacheController:
         # MIN reduction includes the source's actual result before publication.
         if getattr(self, "host_dedup", None) is not None and self.host_dedup.is_dummy:
             return len(batch_hashes)
+        fault = _prefetch_fault_spec()
+        if (
+            fault is not None
+            and not getattr(operation, "_debug_fault_done", False)
+            and self.storage_config.tp_rank == fault[0]
+            and zlib.crc32(str(operation.request_id).encode()) % fault[1] == 0
+        ):
+            # SGLANG_DEBUG_PREFETCH_FAULT: a slow failed read on this rank only.
+            operation._debug_fault_done = True
+            logger.warning(
+                "PREFETCH_FAULT injected req=%s rank=%d sleep_s=%.0f",
+                operation.request_id,
+                fault[0],
+                fault[2],
+            )
+            time.sleep(fault[2])
+            return 0
         # Read from KV pool.
         kv_hits = self.page_get_func(
             operation, batch_hashes, batch_host_indices, extra_info
@@ -2180,11 +2286,12 @@ class HiCacheController:
         # Clamp to minimal number of hits.
         return min([kv_hits, *sidecar_hits.values()])
 
-    def prefetch_io_aux_func(self):
+    def prefetch_io_aux_func(self, lane: int = 0):
         """
-        Auxiliary function conducting IO operations for prefetching.
+        Auxiliary function conducting IO operations for prefetching. ``lane``
+        1 is the small-prefetch lane (SGLANG_PREFETCH_SMALL_LANE_PAGES).
         """
-        prefetch_buffer = self.prefetch_buffer
+        prefetch_buffer = self.prefetch_buffer_small if lane else self.prefetch_buffer
         while not self.storage_stop_event.is_set():
             try:
                 operation = prefetch_buffer.get(block=True, timeout=1)
@@ -2196,11 +2303,14 @@ class HiCacheController:
                 try:
                     self._page_transfer(operation)
                 finally:
+                    # This rank's reads are over (the timeout vote reads it:
+                    # SGLANG_PREFETCH_NO_TIMEOUT_AFTER_READS).
+                    operation.io_reads_done = True
                     # Includes hybrid trailing-pool reads. Scheduler-side
                     # cancellation must not unpin their source buffers early.
                     if operation.is_terminated():
                         self._notify_prefetch_terminated(operation)
-                    self.prefetch_sync_queue.put(
+                    self._prefetch_sync_queue_of(operation).put(
                         PrefetchAck(
                             rid=operation.request_id,
                             completed_req=True,
@@ -2457,9 +2567,13 @@ class HiCacheController:
             finally:
                 backup_queue.task_done()
 
-    def prefetch_sync_thread_func(self):
-        """Synchronize prefetch results across all PP and TP ranks."""
-        prefetch_sync_queue = self.prefetch_sync_queue
+    def prefetch_sync_thread_func(self, lane: int = 0):
+        """Synchronize prefetch results across all PP and TP ranks (one thread
+        per IO lane; ``lane`` 1 is the small-prefetch lane)."""
+        prefetch_sync_queue = (
+            self.prefetch_sync_queue_small if lane else self.prefetch_sync_queue
+        )
+        ack_queue = self.ack_prefetch_queue_small if lane else self.ack_prefetch_queue
         while not self.storage_stop_event.is_set() or not prefetch_sync_queue.empty():
             try:
                 ack = prefetch_sync_queue.get(block=True, timeout=1)
@@ -2469,7 +2583,7 @@ class HiCacheController:
                 if ack is None:
                     continue
                 self._reduce_prefetch_ack(ack)
-                self.ack_prefetch_queue.put(ack)
+                ack_queue.put(ack)
             finally:
                 prefetch_sync_queue.task_done()
 
@@ -2483,6 +2597,6 @@ class HiCacheController:
             self._all_reduce(
                 completed_tokens_tensor,
                 torch.distributed.ReduceOp.MIN,
-                self.prefetch_completion_sync_groups,
+                self._prefetch_completion_groups_of(ack.operation),
             )
             ack.completed_tokens = completed_tokens_tensor.item()

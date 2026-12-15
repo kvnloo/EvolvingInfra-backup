@@ -666,3 +666,78 @@ def resolve_host_port(base_url: str, host: str, port: int) -> str:
     if base_url:
         return base_url
     return NetworkAddress(host, port).to_host_port_str()
+
+
+# Linux TCP counters logged by log_net_counters (/proc/net/snmp "Tcp", /proc/net/netstat "TcpExt").
+_TCP_COUNTERS = {
+    "Tcp": ("ActiveOpens", "AttemptFails", "InSegs", "OutSegs", "RetransSegs", "InErrs", "OutRsts"),
+    "TcpExt": ("TCPSynRetrans", "TCPTimeouts", "TCPLossProbes", "ListenOverflows", "ListenDrops",
+               "TCPAbortOnTimeout"),
+}
+
+
+def read_tcp_counters() -> dict:
+    """TCP counters of this network namespace, by name; empty where /proc/net is unreadable."""
+    counters = {}
+    for path in ("/proc/net/snmp", "/proc/net/netstat"):
+        try:
+            with open(path) as f:
+                lines = f.read().splitlines()
+        except OSError:
+            continue
+        for names, values in zip(lines[::2], lines[1::2]):
+            prefix, _, keys = names.partition(":")
+            wanted = _TCP_COUNTERS.get(prefix)
+            if not wanted:
+                continue
+            for key, value in zip(keys.split(), values.partition(":")[2].split()):
+                if key in wanted:
+                    counters[key] = int(value)
+    return counters
+
+
+def read_ena_allowance_counters() -> dict:
+    """The *_allowance_exceeded counters (ethtool -S) of every interface; empty without ethtool."""
+    import shutil
+    import subprocess
+
+    ethtool = shutil.which("ethtool")
+    if ethtool is None:
+        return {}
+    counters = {}
+    for iface in sorted(os.listdir("/sys/class/net")):
+        if iface == "lo":
+            continue
+        try:
+            text = subprocess.run(
+                [ethtool, "-S", iface], capture_output=True, text=True, timeout=5
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        for line in text.splitlines():
+            name, _, value = line.strip().partition(":")
+            if name.endswith("allowance_exceeded") and value.strip().isdigit():
+                counters[f"{iface}.{name}"] = int(value)
+    return counters
+
+
+def log_net_counters(interval_s: float, label: str) -> threading.Thread:
+    """Log the TCP and ENA allowance counters every ``interval_s`` seconds (daemon thread).
+
+    Each line is "NET_COUNTERS <label> name=value ..." with cumulative counts.
+    """
+
+    def run():
+        while True:
+            counters = read_tcp_counters()
+            counters.update(read_ena_allowance_counters())
+            logger.info(
+                "NET_COUNTERS %s %s",
+                label,
+                " ".join(f"{k}={v}" for k, v in sorted(counters.items())),
+            )
+            time.sleep(interval_s)
+
+    thread = threading.Thread(target=run, daemon=True, name="net-counters")
+    thread.start()
+    return thread

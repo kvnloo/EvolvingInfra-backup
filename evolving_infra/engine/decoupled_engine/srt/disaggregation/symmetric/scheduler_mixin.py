@@ -175,6 +175,159 @@ def await_reader_timeout_s() -> Optional[float]:
     return timeout
 
 
+# multimodal/processors/qwen_vl.py PREPARED_IMAGE_DEFERRED_KEY (not imported: the
+# processor module pulls in the image stack).
+_DEFERRED_IMAGE_KEY = "prepared_image_deferred"
+
+
+def _needs_image_recovery(req: Req) -> bool:
+    """Whether a local prefill of `req` needs its prepared images' original pixels."""
+    mm_input = getattr(req, "multimodal_inputs", None)
+    return mm_input is not None and any(
+        item.is_image() and "prepared_image_source" in (item.model_specific_data or {})
+        for item in mm_input.mm_items
+    )
+
+
+def _queue_after_images(sched: Scheduler, req: Req, late_cfg) -> None:
+    """The rest of `symmetric_add_request` once the request's images are on the host."""
+    if req.export_mark is not None and not req.finished():
+        late = late_cfg is not None
+        began = (
+            sched.export_table.begin_export(
+                req, late=True, arrival_seq=req.sym_arrival_seq
+            )
+            if late
+            else sched.export_table.begin_export(req)
+        )
+        if not began:
+            sched.symmetric_reject(
+                req, "No free export aux slot; retry later (symmetric-pd ExportTable)"
+            )
+            return
+        if sched.export_table.compute_before_allocation:
+            # Fixed reader identity was broadcast with this request. It
+            # permits P compute, but does not allocate any reader pages.
+            req.late_d_need = True
+            req.pending_bootstrap = True
+            req.late_d_start_ok = True
+            req.late_d_entry_pass = sched.forward_ct
+        elif sched.export_table.await_reader:
+            # F-C, reader-first: queued by symmetric_pre_schedule once the
+            # reader admitted the import (ExportTable.poll_begun). Late D:
+            # the binder sends the ADMIT; the storage prefetch runs while
+            # the P-leg is held.
+            if late:
+                sched._prefetch_kvcache(req)
+                req.time_stats.late_d_hold_time = time.perf_counter()
+            sched.export_table.hold(req)
+            _guard_arrival(sched, req)
+            return
+    sched._prefetch_kvcache(req)
+    sched.waiting_queue.append(req)
+    _guard_arrival(sched, req)
+    req.time_stats.set_wait_queue_entry_time()
+
+
+def _guard_arrival(sched: Scheduler, req: Req) -> None:
+    """SGLANG_QUEUED_KV_PROTECT: lock the queued P-leg's local host prefix
+    (S-ARRIVE; skipped while its pull's anchor lock holds it)."""
+    guard = getattr(sched, "queued_prefix_guard", None)
+    if guard is not None:
+        guard.on_arrival(req)
+
+
+def _abort_image_recovery(sched: Scheduler, req: Req) -> None:
+    prepare_abort(
+        req,
+        "Original images could not be recovered for KV recomputation.",
+        status_code=HTTPStatus.BAD_GATEWAY,
+    )
+    sched.output_streamer.stream_output([req], req.return_logprob)
+    # Aborted with no KV, so no cache_finished_req: end the
+    # request's retention registration count (soft pin).
+    forget_kv_session_request(sched, req)
+
+
+def _recover_images(sched: Scheduler, req: Req) -> bool:
+    """Recover the original pixels of the request's prepared images. True on success.
+    Touches only the request and the processor, so a background thread may run it."""
+    mm_input = req.multimodal_inputs
+    recovered = True
+    try:
+        kimi_items = [
+            item
+            for item in mm_input.mm_items
+            if (item.model_specific_data or {})
+            .get("image_config", {})
+            .get("layout_type")
+            == "kimi_k25"
+        ]
+        deepseek_items = [
+            item
+            for item in mm_input.mm_items
+            if item.is_image()
+            and (item.model_specific_data or {})
+            .get("image_config", {})
+            .get("layout_type")
+            is None
+        ]
+        qwen_items = [
+            item
+            for item in mm_input.mm_items
+            if (item.model_specific_data or {})
+            .get("image_config", {})
+            .get("layout_type")
+            == "qwen3_5"
+            # A prefill leg's omitted image waits for its admission
+            # (Scheduler._sym_recover_deferred_images).
+            and not (item.model_specific_data or {}).get(_DEFERRED_IMAGE_KEY)
+        ]
+        pending = [
+            item
+            for item in mm_input.mm_items
+            if item.is_image()
+            and item.feature is None
+            and not (item.model_specific_data or {}).get(_DEFERRED_IMAGE_KEY)
+        ]
+        if any(
+            (item.model_specific_data or {})
+            .get("image_config", {})
+            .get("layout_type")
+            not in (None, "kimi_k25", "qwen3_5")
+            for item in pending
+        ):
+            raise ValueError("Unsupported metadata-only image layout")
+        if kimi_items:
+            from decoupled_engine.srt.multimodal.processors.kimi_k25 import (
+                materialize_prepared_images as materialize_kimi_images,
+            )
+
+            materialize_kimi_images(kimi_items)
+        if deepseek_items:
+            from decoupled_engine.srt.multimodal.processors.deepseek_v4_vl import (
+                materialize_prepared_images as materialize_deepseek_images,
+            )
+
+            materialize_deepseek_images(deepseek_items)
+        if qwen_items:
+            from decoupled_engine.srt.multimodal.processors.qwen_vl import (
+                materialize_prepared_images as materialize_qwen_images,
+            )
+
+            materialize_qwen_images(
+                qwen_items, processor=getattr(sched, "processor", None)
+            )
+    except Exception as exc:
+        recovered = False
+        logger.warning(
+            "symmetric-pd image recovery rid=%s failed (%s)",
+            req.rid,
+            type(exc).__name__,
+        )
+    return recovered
+
+
 def _late_cfg(sched: Scheduler):
     """The symmetric late-D config, or None when late D is off (also for a
     scheduler stand-in without the attribute)."""
@@ -278,6 +431,7 @@ def _queue_for_prefill(sched: Scheduler, req: Req) -> None:
         insert_by_arrival(sched.waiting_queue, req)
     else:
         sched.waiting_queue.append(req)
+    _guard_arrival(sched, req)
     req.time_stats.set_wait_queue_entry_time()
 
 
@@ -524,7 +678,26 @@ class SchedulerSymmetricMixin:
             )
         else:
             consensus_group, consensus_size = self.tp_cpu_group, parallel.tp_size
-        rank_consensus = RankConsensus(consensus_group, consensus_size)
+        reduce_fn = None
+        if (
+            envs.SGLANG_SYMMETRIC_SHM_CONSENSUS.get()
+            and consensus_size > 1
+            and consensus_group is not None
+        ):
+            from decoupled_engine.srt.disaggregation.symmetric.consensus import (
+                _torch_min_all_reduce,
+            )
+            from decoupled_engine.srt.disaggregation.symmetric.shm_consensus import (
+                ShmMinReducer,
+            )
+
+            # Collective over the group: every rank reads the same environment.
+            reduce_fn = ShmMinReducer.create(
+                consensus_group, consensus_size, _torch_min_all_reduce
+            )
+        rank_consensus = RankConsensus(
+            consensus_group, consensus_size, reduce_fn=reduce_fn
+        )
         from decoupled_engine.srt.disaggregation.symmetric.decode_capacity import (
             PagedDecodeCapacity,
         )
@@ -700,7 +873,9 @@ class SchedulerSymmetricMixin:
             type(reader_plane).__name__,
             buffer_size,
             extra_slots,
-            "gloo" if rank_consensus.enabled else "local",
+            ("shm" if reduce_fn is not None else "gloo")
+            if rank_consensus.enabled
+            else "local",
             consensus_size,
             self.import_queue.swa_tail_import,
             swa_tail_window is not None,
@@ -979,42 +1154,16 @@ class SchedulerSymmetricMixin:
             return
         if self._abort_on_queued_limit(req):
             return
+        if (
+            is_retracted
+            and envs.SGLANG_SYMMETRIC_ASYNC_IMAGE_RECOVERY.get()
+            and _needs_image_recovery(req)
+        ):
+            self._symmetric_start_image_recovery(req)
+            return
         if not self._symmetric_materialize_images(req):
             return
-        if req.export_mark is not None and not req.finished():
-            late = late_cfg is not None
-            began = (
-                self.export_table.begin_export(
-                    req, late=True, arrival_seq=req.sym_arrival_seq
-                )
-                if late
-                else self.export_table.begin_export(req)
-            )
-            if not began:
-                self.symmetric_reject(
-                    req, "No free export aux slot; retry later (symmetric-pd ExportTable)"
-                )
-                return
-            if self.export_table.compute_before_allocation:
-                # Fixed reader identity was broadcast with this request. It
-                # permits P compute, but does not allocate any reader pages.
-                req.late_d_need = True
-                req.pending_bootstrap = True
-                req.late_d_start_ok = True
-                req.late_d_entry_pass = self.forward_ct
-            elif self.export_table.await_reader:
-                # F-C, reader-first: queued by symmetric_pre_schedule once the
-                # reader admitted the import (ExportTable.poll_begun). Late D:
-                # the binder sends the ADMIT; the storage prefetch runs while
-                # the P-leg is held.
-                if late:
-                    self._prefetch_kvcache(req)
-                    req.time_stats.late_d_hold_time = time.perf_counter()
-                self.export_table.hold(req)
-                return
-        self._prefetch_kvcache(req)
-        self.waiting_queue.append(req)
-        req.time_stats.set_wait_queue_entry_time()
+        _queue_after_images(self, req, late_cfg)
 
     def init_symmetric_bootstrap_prefetch(self: Scheduler):
         """SGLANG_SYMMETRIC_BWP: the bootstrap prefetcher of a symmetric
@@ -1092,6 +1241,7 @@ class SchedulerSymmetricMixin:
         self: Scheduler, running_batch: ScheduleBatch
     ) -> ScheduleBatch:
         """Called from get_next_batch_to_run after the last-batch merge."""
+        self.symmetric_poll_image_recoveries()
         with phase("sym.export.poll_released"):
             for req, reason in self.export_table.poll_released():
                 self._symmetric_free_exported(req, reason)
@@ -1908,96 +2058,135 @@ class SchedulerSymmetricMixin:
 
     def _symmetric_materialize_images(self: Scheduler, req: Req) -> bool:
         """Recover original pixels before local prefill, including D retraction."""
-        mm_input = getattr(req, "multimodal_inputs", None)
-        if mm_input is not None and any(
-            item.is_image()
-            and "prepared_image_source" in (item.model_specific_data or {})
-            for item in mm_input.mm_items
-        ):
-            recovered = True
-            try:
-                kimi_items = [
-                    item
-                    for item in mm_input.mm_items
-                    if (item.model_specific_data or {})
-                    .get("image_config", {})
-                    .get("layout_type")
-                    == "kimi_k25"
-                ]
-                deepseek_items = [
-                    item
-                    for item in mm_input.mm_items
-                    if item.is_image()
-                    and (item.model_specific_data or {})
-                    .get("image_config", {})
-                    .get("layout_type")
-                    is None
-                ]
-                qwen_items = [
-                    item
-                    for item in mm_input.mm_items
-                    if (item.model_specific_data or {})
-                    .get("image_config", {})
-                    .get("layout_type")
-                    == "qwen3_5"
-                ]
-                pending = [
-                    item
-                    for item in mm_input.mm_items
-                    if item.is_image() and item.feature is None
-                ]
-                if any(
-                    (item.model_specific_data or {})
-                    .get("image_config", {})
-                    .get("layout_type")
-                    not in (None, "kimi_k25", "qwen3_5")
-                    for item in pending
-                ):
-                    raise ValueError("Unsupported metadata-only image layout")
-                if kimi_items:
-                    from decoupled_engine.srt.multimodal.processors.kimi_k25 import (
-                        materialize_prepared_images as materialize_kimi_images,
-                    )
-
-                    materialize_kimi_images(kimi_items)
-                if deepseek_items:
-                    from decoupled_engine.srt.multimodal.processors.deepseek_v4_vl import (
-                        materialize_prepared_images as materialize_deepseek_images,
-                    )
-
-                    materialize_deepseek_images(deepseek_items)
-                if qwen_items:
-                    from decoupled_engine.srt.multimodal.processors.qwen_vl import (
-                        materialize_prepared_images as materialize_qwen_images,
-                    )
-
-                    materialize_qwen_images(
-                        qwen_items, processor=getattr(self, "processor", None)
-                    )
-            except Exception as exc:
-                recovered = False
-                logger.warning(
-                    "symmetric-pd image recovery rid=%s failed (%s)",
-                    req.rid,
-                    type(exc).__name__,
-                )
+        if _needs_image_recovery(req):
+            recovered = _recover_images(self, req)
             # All TP ranks must either recompute or abort together, including
             # when just one rank's HTTP retrieval fails.
             agreed = self.import_queue.consensus.agree(
                 [_consensus.READY if recovered else _consensus.FAILED]
             )
             if agreed[0] != _consensus.READY:
-                prepare_abort(
-                    req,
-                    "Original images could not be recovered for KV recomputation.",
-                    status_code=HTTPStatus.BAD_GATEWAY,
-                )
-                self.output_streamer.stream_output([req], req.return_logprob)
-                # Aborted with no KV, so no cache_finished_req: end the
-                # request's retention registration count (soft pin).
-                forget_kv_session_request(self, req)
+                _abort_image_recovery(self, req)
                 return False
         return True
+
+    def _sym_recover_deferred_images(
+        self: Scheduler, req: Req, start: Optional[int] = None, end: Optional[int] = None
+    ) -> bool:
+        """Frontend p_image_dedup: fetch the pixels of the deferred (omitted) images whose
+        tokens a prefill leg is about to compute, before it is admitted.
+
+        The computed tokens are [start, end): by default the matched device + host prefix
+        of `init_next_round_input` to the end of the input. The images are chosen by their deferred mark
+        and offsets only, which every TP rank holds alike at the same admission point, so
+        the vote below is aligned; the mark is cleared only on an agreed success.
+
+        Returns:
+            True when no deferred image is needed or every rank recovered them; False
+            (the request waits this pass) when any rank failed.
+        """
+        mm_input = getattr(req, "multimodal_inputs", None)
+        if mm_input is None or not mm_input.mm_items:
+            return True
+        if start is None:
+            start = req.prefix_len + int(getattr(req, "host_hit_length", 0) or 0)
+        if end is None:
+            end = len(req.full_untruncated_fill_ids)
+        need = [
+            item
+            for item in mm_input.mm_items
+            if item.is_image()
+            and (item.model_specific_data or {}).get(_DEFERRED_IMAGE_KEY)
+            and any(e >= start and s < end for s, e in item.offsets)
+        ]
+        if not need:
+            return True
+        recovered = True
+        try:
+            from decoupled_engine.srt.multimodal.processors.qwen_vl import (
+                materialize_prepared_images as materialize_qwen_images,
+            )
+
+            # Skips an image whose pixels a failed earlier pass already recovered.
+            materialize_qwen_images(need, processor=getattr(self, "processor", None))
+        except Exception as exc:
+            recovered = False
+            logger.warning(
+                "deferred image recovery rid=%s failed (%s)", req.rid, type(exc).__name__
+            )
+        queue = getattr(self, "import_queue", None)
+        if queue is not None:
+            agreed = queue.consensus.agree(
+                [_consensus.READY if recovered else _consensus.FAILED]
+            )
+            recovered = agreed[0] == _consensus.READY
+        if recovered:
+            for item in need:
+                item.model_specific_data.pop(_DEFERRED_IMAGE_KEY, None)
+            self._sym_deferred_image_fetches = getattr(
+                self, "_sym_deferred_image_fetches", 0
+            ) + len(need)
+        if getattr(self, "tp_rank", 0) == 0:
+            logger.info(
+                "DEFERRED_IMAGES rid=%s fetched=%d start=%d end=%d ok=%d total=%d",
+                req.rid,
+                len(need),
+                start,
+                end,
+                int(recovered),
+                getattr(self, "_sym_deferred_image_fetches", 0),
+            )
+        return recovered
+
+    def _symmetric_start_image_recovery(self: Scheduler, req: Req) -> None:
+        """SGLANG_SYMMETRIC_ASYNC_IMAGE_RECOVERY: recover a retracted request's images on a
+        background thread. The request leaves the recompute registry until every TP rank has
+        its images (`symmetric_poll_image_recoveries`), so recompute admission cannot pick it
+        before."""
+        pool = getattr(self, "_sym_image_pool", None)
+        if pool is None:
+            from concurrent.futures import ThreadPoolExecutor
+
+            pool = self._sym_image_pool = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="sym-image-recovery"
+            )
+            self._sym_image_recoveries = []
+        recompute = getattr(self, "_symmetric_recompute_pending", {})
+        registered = recompute.pop(req.rid, None) is not None
+        self._sym_image_recoveries.append(
+            (req, registered, pool.submit(_recover_images, self, req))
+        )
+
+    @timed_phase("sym.image_recovery_poll")
+    def symmetric_poll_image_recoveries(self: Scheduler) -> None:
+        """Every TP rank, once per scheduler pass: one vote over the background image
+        recoveries in arrival order (the same order on every rank). A request whose images
+        every rank recovered goes on as `symmetric_add_request` would have; one that failed on
+        any rank is aborted on every rank; the others wait."""
+        pending = getattr(self, "_sym_image_recoveries", None)
+        if not pending:
+            return
+        local = [
+            _consensus.PENDING
+            if not future.done()
+            else _consensus.READY
+            if future.exception() is None and future.result()
+            else _consensus.FAILED
+            for _, _, future in pending
+        ]
+        agreed = self.import_queue.consensus.agree(local)
+        waiting = []
+        for (req, registered, future), state in zip(pending, agreed):
+            if state == _consensus.PENDING:
+                waiting.append((req, registered, future))
+            elif state == _consensus.READY:
+                if registered:
+                    self._symmetric_recompute_pending[req.rid] = req
+                _queue_after_images(self, req, _late_cfg(self))
+            else:
+                _abort_image_recovery(self, req)
+        self._sym_image_recoveries = waiting
+
 
     @timed_phase("sym_merge_prebuilt")
     def _symmetric_merge_prebuilt(

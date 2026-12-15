@@ -10,7 +10,7 @@ import math
 import time
 
 from evolving_infra.planner.policy.capacity import capacities
-from evolving_infra.planner.policy.split_policy import decide
+from evolving_infra.planner.policy.split_policy import decide, decide_closed_loop
 from evolving_infra.planner.policy.workload import minute_slices, population_mean, workload_delta
 from evolving_infra.planner.router_client import cas_update
 from evolving_infra.planner.utils import positive
@@ -34,8 +34,7 @@ class SplitController:
     compare-and-set update, and keeps the post-switch exclusion and the current P observations."""
 
     def __init__(self, fit, node_urls, initial, *, experts, top_k, fit_digest=None, exclusion_s=120.,
-                 slice_secs=60., switch_standard_errors=2., observation_gap_max_secs=15.,
-                 min_relative_gain=.02, cache_history=None, prefill_preference_tolerance=0.):
+                 slice_secs=60., switch_standard_errors=2., observation_gap_max_secs=15., robots=None):
         self.workers = fit['workers']
         self.urls = dict(node_urls)
         if set(self.workers) != set(self.urls):
@@ -50,8 +49,9 @@ class SplitController:
         self.exclusion_s = positive(exclusion_s, 'post-switch exclusion')
         self.slice_secs, self.switch_standard_errors = slice_secs, switch_standard_errors
         self.observation_gap_max_secs = observation_gap_max_secs
-        self.min_relative_gain, self.cache_history = min_relative_gain, cache_history
-        self.prefill_preference_tolerance = prefill_preference_tolerance
+        # Robots of a closed-loop workload (--closed-loop-population): decisions compare closed-loop request
+        # rates (decide_closed_loop); None compares saturated capacities (decide).
+        self.robots = robots
         self.clock = time.monotonic
         self.prediction_excluded_from = None
         self.prediction_resume_at = None
@@ -123,10 +123,11 @@ class SplitController:
         self.prediction_excluded_from = self.prediction_resume_at = None
         return 'reset'
 
-    def propose(self, samples):
+    def propose(self, samples, sessions=None):
         """Decide from the observations that start at the counter boundary.
 
-        The whole interval is recorded; candidates are compared per slice.
+        The whole interval is recorded; candidates are compared per slice. The closed-loop rule also needs
+        `sessions`, the session inputs of the same interval and slices (managers.planner_manager.observe_sessions).
         """
         if (self.prediction_resume_at is not None or self.prediction_awaiting_drain
                 or any(row['snapshot'].get('draining') for row in samples)):
@@ -148,15 +149,21 @@ class SplitController:
                     decode_population=population_mean(part, max_gap_s=self.observation_gap_max_secs)['potential']))
             except ValueError as error:
                 raise ValueError(f'Workload slice {number}: {error}') from error
-        kwargs = dict(experts=self.experts, top_k=self.top_k, onboarding=self.onboarding, cache_history=self.cache_history)
-        decision = decide(self.workers, roles, work, **kwargs, minutes=minutes,
-            decode_population=population['potential'], required_standard_errors=self.switch_standard_errors,
-            min_relative_gain=self.min_relative_gain, prefill_preference_tolerance=self.prefill_preference_tolerance)
-        for candidate in decision['candidates']:
-            if 'estimate' in candidate:
-                candidate['saturated_estimate'] = capacities(
-                    self.workers, candidate['roles'], work, cache_population=population['potential'],
-                    current_pool=tuple(sorted(n for n, r in roles.items() if r == 'prefill')), **kwargs)
+        kwargs = dict(experts=self.experts, top_k=self.top_k, onboarding=self.onboarding)
+        if self.robots is None:
+            decision = decide(self.workers, roles, work, **kwargs, minutes=minutes,
+                decode_population=population['potential'], required_standard_errors=self.switch_standard_errors)
+            for candidate in decision['candidates']:
+                if 'estimate' in candidate:
+                    candidate['saturated_estimate'] = capacities(
+                        self.workers, candidate['roles'], work, **kwargs)
+        else:
+            bounds = [(part[0]['wall'], part[-1]['wall']) for part in minute_slices(samples, self.slice_secs)]
+            if sessions is None or [tuple(b) for b in sessions['bounds']] != bounds:
+                raise ValueError('Session inputs do not cover the decision slices')
+            decision = decide_closed_loop(self.workers, roles, sessions, robots=self.robots, **kwargs,
+                                          required_standard_errors=self.switch_standard_errors)
+            decision['sessions'] = sessions
         decision.update(workload=work, population=population, minutes=minutes,
                         before=self.assignment)
         return decision

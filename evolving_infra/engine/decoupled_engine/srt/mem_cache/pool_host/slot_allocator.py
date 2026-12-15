@@ -34,6 +34,16 @@ Invariants:
                  scheduler -> servicer interface is a queue put plus one
                  page_generation() read under the pool lock at store time.
 
+Dynamic reserve (SGLANG_PEER_KV_DYNAMIC_RESERVE, enable_dynamic_reserve): R0
+is re-agreed at every HiCache step sync instead of fixed at init. Each rank
+proposes its protected pages plus room for new pins (propose_reserve), the
+step-sync reduction takes the MAX over the TP ranks, and every rank installs
+that value at the same lockstep point (install_reserve), so I1 holds with the
+agreed R0. Pins are bounded by pin_cap_pages, which is never above the
+installed reserve: between a proposal and its install it is the lower of the
+two, so a smaller agreed R0 still covers every protected page (I3). The
+servicer state enters a decision only through that MAX reduction.
+
 Granule = the pool's allocation unit in slots (page_size for the DeepSeek-V4
 anchors). All indices passed in are slot indices; pages are groups of
 ``granule`` consecutive slots starting at a multiple of ``granule``.
@@ -83,6 +93,17 @@ class PageSlotAllocator:
             )
         self.reserve_pages = int(reserve_pages)
         self.reserve_slots = self.reserve_pages * self.granule
+        # Upper bound of protected pages (try_pin). Equal to reserve_pages,
+        # except between propose_reserve and install_reserve.
+        self.pin_cap_pages = self.reserve_pages
+        # Dynamic reserve: off until enable_dynamic_reserve. max_reserve_pages
+        # is the reserve set at init; margin_pages the room for new pins a
+        # proposal adds; _demand the new pages of pins refused by the cap since
+        # the last proposal, one entry per refused request (its key).
+        self.dynamic = False
+        self.max_reserve_pages = self.reserve_pages
+        self.margin_pages = 0
+        self._demand: dict = {}
         self.lock = lock if lock is not None else threading.RLock()
 
         # Free-list state (as in the stock pools).
@@ -114,6 +135,15 @@ class PageSlotAllocator:
         self.stats_partial_pins = 0
         self.stats_quarantined_total = 0
         self.stats_cooled_total = 0
+        self.stats_deficit_evictions = 0
+        self.stats_deficit_slots = 0
+        # Dynamic reserve window (take_window_stats): time-weighted reserve,
+        # its maximum, the maximum of protected pages, installs.
+        self._win_t0 = self._win_last = time.monotonic()
+        self._win_area = 0.0
+        self._win_max_reserve = self.reserve_pages
+        self._win_max_protected = 0
+        self._win_installs = 0
         # Optional hook fired with the slot tensor of pages entering the free
         # lists (debug poison detector); never fired for protected pages.
         self.poison_hook: Optional[Callable[[torch.Tensor], None]] = None
@@ -185,9 +215,16 @@ class PageSlotAllocator:
             f"withheld={self.num_withheld} used={self.num_used} granule={self.granule} "
             f"num_slots={self.num_slots}"
         )
-        assert self.num_withheld <= self.num_protected <= self.reserve_pages, (
+        assert (
+            self.num_withheld
+            <= self.num_protected
+            <= self.pin_cap_pages
+            <= self.reserve_pages
+            <= self.max_reserve_pages
+        ), (
             f"PageSlotAllocator({self.name}) reserve overrun: withheld={self.num_withheld} "
-            f"protected={self.num_protected} reserve={self.reserve_pages}"
+            f"protected={self.num_protected} pin_cap={self.pin_cap_pages} "
+            f"reserve={self.reserve_pages} max_reserve={self.max_reserve_pages}"
         )
 
     # ------------------------------------------------------------------
@@ -295,11 +332,20 @@ class PageSlotAllocator:
         """Generation per page of ``indices`` (scheduler thread, store time)."""
         return self.gen[self._pages_of(indices)].tolist()
 
-    def try_pin(self, indices: torch.Tensor, gens: Sequence[int]) -> int:
+    def try_pin(
+        self,
+        indices: torch.Tensor,
+        gens: Sequence[int],
+        demand_key: Optional[object] = None,
+    ) -> int:
         """Pin the longest prefix of pages that is still allocated with the
-        recorded generation and fits the reserve. Returns the number of pages
-        pinned (0 = nothing pinned). Pages are pinned in order, so the reader's
-        contiguous-prefix lease model is preserved."""
+        recorded generation and fits the reserve (pin_cap_pages). Returns the
+        number of pages pinned (0 = nothing pinned). Pages are pinned in order,
+        so the reader's contiguous-prefix lease model is preserved.
+
+        ``demand_key``: when the reserve cuts the prefix, record under this key
+        the new pages the whole valid prefix needs; the next propose_reserve
+        adds them (a retry of the same request replaces its entry)."""
         self._ensure_pin_state()
         pages = self._pages_of(indices)
         n = int(pages.numel())
@@ -310,22 +356,37 @@ class PageSlotAllocator:
         used = self.used[pages].tolist()
         gen_now = self.gen[pages].tolist()
         prot = self.protected[pages].tolist()
-        budget = self.reserve_pages - self.num_protected
+        budget = self.pin_cap_pages - self.num_protected
+        # Only a dynamic reserve consumes the demand (propose_reserve).
+        count_demand = demand_key is not None and self.dynamic
         accepted = 0
         new_protected = 0
+        need_new = 0
+        cut = False
         seen: set = set()
         for i in range(n):
             p = int(pages[i])
             if not used[i] or gen_now[i] != int(gens[i]):
-                self.stats_pin_refused_stale += 1
+                if not cut:
+                    self.stats_pin_refused_stale += 1
                 break
-            if not prot[i] and p not in seen:
-                if new_protected + 1 > budget:
-                    self.stats_pin_refused_reserve += 1
-                    break
-                new_protected += 1
+            fresh = not prot[i] and p not in seen
+            if fresh:
                 seen.add(p)
+                need_new += 1
+            if cut:
+                continue  # counting the demand only
+            if fresh and new_protected + 1 > budget:
+                self.stats_pin_refused_reserve += 1
+                cut = True
+                if not count_demand:
+                    break
+                continue
+            if fresh:
+                new_protected += 1
             accepted = i + 1
+        if cut and count_demand:
+            self._demand[demand_key] = need_new
         if accepted == 0:
             return 0
         if accepted < n:
@@ -334,6 +395,8 @@ class PageSlotAllocator:
         self.pin_count[acc] += 1
         self.protected[acc] = True
         self.num_protected += new_protected
+        if self.num_protected > self._win_max_protected:
+            self._win_max_protected = self.num_protected
         return accepted
 
     def unpin(
@@ -408,9 +471,83 @@ class PageSlotAllocator:
             self._push_release(torch.tensor(release_pages, dtype=torch.int64))
         return len(release_pages)
 
+    # ------------------------------------------------------------------
+    # dynamic reserve (scheduler thread, at the HiCache step sync)
+    # ------------------------------------------------------------------
+
+    def enable_dynamic_reserve(self, margin_pages: int) -> None:
+        """Re-agree the reserve at every step sync. The reserve set at init
+        becomes the upper bound and stays in force until the first install."""
+        self.dynamic = True
+        self.margin_pages = max(0, int(margin_pages))
+        self.max_reserve_pages = self.reserve_pages
+        self._win_reset(time.monotonic())
+
+    def propose_reserve(self) -> int:
+        """This rank's reserve for the next interval: the protected pages plus
+        room for new pins (the margin, or the new pages of the pins refused
+        since the last proposal if more), at most max_reserve_pages. Until the
+        agreed value is installed, pins stay within the lower of this proposal
+        and the installed reserve."""
+        demand = sum(self._demand.values())
+        self._demand.clear()
+        want = self.num_protected + max(self.margin_pages, demand)
+        proposal = max(self.num_protected, min(self.max_reserve_pages, want))
+        self.pin_cap_pages = min(proposal, self.reserve_pages)
+        return proposal
+
+    def install_reserve(self, agreed_pages: int) -> None:
+        """Install the MAX of every rank's proposal, at the same lockstep point
+        on every rank: available_size() moves by the same amount everywhere."""
+        agreed = int(agreed_pages)
+        assert self.pin_cap_pages <= agreed <= self.max_reserve_pages, (
+            f"PageSlotAllocator({self.name}): agreed reserve {agreed} outside "
+            f"[{self.pin_cap_pages}, {self.max_reserve_pages}]"
+        )
+        now = time.monotonic()
+        self._win_area += self.reserve_pages * (now - self._win_last)
+        self._win_last = now
+        self.reserve_pages = agreed
+        self.reserve_slots = agreed * self.granule
+        self.pin_cap_pages = agreed
+        self._win_max_reserve = max(self._win_max_reserve, agreed)
+        self._win_installs += 1
+
+    def note_deficit_eviction(self, slots: int) -> None:
+        """The cache evicted ``slots`` because an install left available_size() < 0."""
+        self.stats_deficit_evictions += 1
+        self.stats_deficit_slots += int(slots)
+
+    def _win_reset(self, now: float) -> None:
+        self._win_t0 = self._win_last = now
+        self._win_area = 0.0
+        self._win_max_reserve = self.reserve_pages
+        self._win_max_protected = self.num_protected
+        self._win_installs = 0
+
+    def take_window_stats(self) -> dict:
+        """Reserve statistics since the last call, then start a new window."""
+        now = time.monotonic()
+        area = self._win_area + self.reserve_pages * (now - self._win_last)
+        span = now - self._win_t0
+        out = {
+            "reserve": self.reserve_pages,
+            "reserve_mean": round(area / span, 1) if span > 0 else float(self.reserve_pages),
+            "reserve_max": self._win_max_reserve,
+            "protected_max": self._win_max_protected,
+            "installs": self._win_installs,
+        }
+        self._win_reset(now)
+        return out
+
     def stats(self) -> dict:
         return {
             "reserve_pages": self.reserve_pages,
+            "pin_cap_pages": self.pin_cap_pages,
+            "max_reserve_pages": self.max_reserve_pages,
+            "dynamic": self.dynamic,
+            "deficit_evictions": self.stats_deficit_evictions,
+            "deficit_slots": self.stats_deficit_slots,
             "protected_pages": self.num_protected,
             "withheld_pages": self.num_withheld,
             "pinned_pages": (

@@ -2008,7 +2008,7 @@ def build_mamba_host_pool(
     capacity = mamba_pool.host_capacity_tokens
     if capacity is None:
         capacity = mamba_pool.size
-    return MambaPoolHost(
+    host_pool = MambaPoolHost(
         pool_info.buffer_info,
         get_memory().hicache_ratio,
         host_size,
@@ -2017,6 +2017,12 @@ def build_mamba_host_pool(
         allocator_type=_get_allocator_type(),
         layout=layout,
     )
+    from decoupled_engine.srt.environ import envs
+
+    reserve = envs.SGLANG_PEER_KV_MAMBA_RESERVE_SLOTS.get()
+    if reserve > 0 and get_memory().enable_peer_kv_servicer:
+        host_pool.enable_peer_serving(reserve_pages=min(reserve, host_pool.size))
+    return host_pool
 
 
 def build_hybrid_mamba_stack(

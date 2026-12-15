@@ -282,9 +282,9 @@ class TreePacker:
         orig = getattr(forward_batch, "_pear_dense_rows", None)
         if orig is None:
             orig = (forward_batch.input_ids, forward_batch.positions, forward_batch.out_cache_loc,
-                    forward_batch.mrope_positions)
+                    forward_batch.mrope_positions, forward_batch.next_token_logits_buffer)
             forward_batch._pear_dense_rows = orig
-        ids, pos, loc, mrope = orig
+        ids, pos, loc, mrope, logits_buffer = orig
         idx = p2d.clamp(min=0)
         valid = p2d >= 0
         forward_batch.input_ids = torch.where(valid, ids[idx], torch.zeros_like(ids[idx]))
@@ -293,6 +293,11 @@ class TreePacker:
             forward_batch.out_cache_loc = torch.where(valid, loc[idx], torch.zeros_like(loc[idx]))
         if mrope is not None:
             forward_batch.mrope_positions = mrope[:, idx]
+        if logits_buffer is not None:
+            # The packed rows' logits land in the front rows of the graphs' shared logits
+            # buffer; a [rows, vocab] buffer of another shape would make the logits processor
+            # allocate an fp32 copy that every captured graph keeps.
+            forward_batch.next_token_logits_buffer = logits_buffer[: p2d.numel()]
         spec_info = forward_batch.spec_info
         if spec_info is not None:
             spec_info.tree_pack_p2d = p2d

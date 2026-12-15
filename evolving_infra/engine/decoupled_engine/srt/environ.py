@@ -440,6 +440,16 @@ class Envs:
     # While skipping, still sync at least once every this many steps (bounds
     # the delay of an op issued on some ranks only, e.g. a rank-local retry).
     SGLANG_HICACHE_IDLE_SYNC_INTERVAL = EnvInt(16)
+    # Diagnosis: each rank records every change of its live storage-prefetch
+    # set, every prefetch_from_storage outcome, admission poll and retry change;
+    # before each prefetch deadline vote the TP ranks compare their sets and, on
+    # a mismatch, log the records and raise. Off: no records, no collective.
+    SGLANG_DEBUG_PREFETCH_DIVERGENCE = EnvBool(False)
+    # Diagnosis: "rank,every,sleep_s". On that TP rank, the first KV read of
+    # every storage prefetch whose request-id CRC32 is divisible by ``every``
+    # sleeps sleep_s seconds and then returns no page (a slow failed peer read
+    # on one rank). Empty: no fault.
+    SGLANG_DEBUG_PREFETCH_FAULT = EnvStr("")
     # Pipeline the per-step HiCache ready-count all-reduce (and, under DSv4
     # window residency, the SWA backfill poll's) by one scheduler step: each
     # step applies the previous step's reduced vector and starts its own as an
@@ -461,6 +471,65 @@ class Envs:
     # replies then carry "poison": true and readers flag pulled segments that
     # carry the pattern ("poisoned" verdict).
     SGLANG_PEER_KV_POISON_ON_RELEASE = EnvBool(False)
+    # kv-p2p owner side, recurrent (Mamba/GDN) state slots a peer reader leases.
+    # N > 0: the Mamba host pool keeps its free list in PageSlotAllocator with
+    # an N-slot reserve on every TP rank; a leased slot that the tree frees
+    # still counts in available_size(), so the value is the same on every
+    # rank, and at most N slots are leased at once (a LOOKUP past that is
+    # refused "mamba_reserve"). 0 (default): the servicer keeps a leased slot
+    # outside the pool until its lease ends, so available_size() can differ
+    # between TP ranks.
+    SGLANG_PEER_KV_MAMBA_RESERVE_SLOTS = EnvInt(0)
+    # kv-p2p owner side: re-agree the pin reserve of each host pool that has one
+    # (KV anchor, Mamba state, SWA) at every HiCache step sync. Each TP rank
+    # proposes its protected pages plus room for new pins (the margin below, or
+    # the new pages of the pins its reserve refused since its last proposal if
+    # more); the step-sync reduction takes the MAX over the ranks and every rank
+    # installs it, evicting host pages when a larger reserve leaves the pool short.
+    # The reserve set at startup (--peer-kv-servicer-reserve-ratio-kv,
+    # SGLANG_PEER_KV_MAMBA_RESERVE_SLOTS) is the upper bound. A lookup whose pins
+    # the reserve cuts is refused (kv_reserve / mamba_reserve; the reader retries)
+    # instead of granted shorter. Off (default): the startup reserve stays fixed.
+    SGLANG_PEER_KV_DYNAMIC_RESERVE = EnvBool(False)
+    # With SGLANG_PEER_KV_DYNAMIC_RESERVE: room for new pins in a proposal, in host
+    # pages of the KV (and SWA) pool. Default 729.
+    SGLANG_PEER_KV_DYNAMIC_RESERVE_MARGIN_PAGES = EnvInt(729)
+    # With SGLANG_PEER_KV_DYNAMIC_RESERVE: the same for Mamba state slots. Default 1.
+    SGLANG_PEER_KV_DYNAMIC_RESERVE_MAMBA_MARGIN = EnvInt(1)
+    # Symmetric workers with peer pulls: a queued request's host KV (its local host
+    # prefix at arrival, its pulled pages once they land) keeps one host lock until
+    # the request is admitted or leaves the queue, and no host eviction releases it.
+    # A pull is issued only when the host has room for its span next to the locked
+    # KV and the pulls in flight; otherwise, and when its host allocation fails, the
+    # request waits in the queue (it is not admitted to recompute) and its pull is
+    # issued, in queue order, once there is room. Off (default): no such locks.
+    SGLANG_QUEUED_KV_PROTECT = EnvBool(False)
+    # Peer pulls: when a queued request's pulled KV is lost before admission, or its
+    # pull fails or times out, pull again if the estimated pull time of the missing
+    # span is below the estimated prefill time of those tokens; otherwise prefill
+    # them. Off (default): a lost pulled span or a failed / timed-out pull is
+    # prefilled. The estimates use the four parameters below.
+    SGLANG_REPULL_BY_COST = EnvBool(False)
+    # Estimated pull time = fixed + pages x per page (seconds).
+    SGLANG_REPULL_PULL_FIXED_S = EnvFloat(0.38)
+    SGLANG_REPULL_PULL_PER_PAGE_S = EnvFloat(0.0035)
+    # Estimated prefill time = tokens x per token + attention pairs x per pair
+    # (seconds; pairs = tokens x (prefix + tokens / 2)).
+    SGLANG_REPULL_COMPUTE_PER_TOKEN_S = EnvFloat(0.0001136)
+    SGLANG_REPULL_COMPUTE_PER_PAIR_S = EnvFloat(2.81e-10)
+    # Storage prefetch timeout (timeout policy): when > 0, replace the backend
+    # extra config's prefetch_timeout_base / prefetch_timeout_per_ki_token.
+    SGLANG_PREFETCH_TIMEOUT_BASE_S = EnvFloat(0.0)
+    SGLANG_PREFETCH_TIMEOUT_PER_KI_TOKEN_S = EnvFloat(0.0)
+    # Storage prefetch timeout: a prefetch whose reads have finished on every TP
+    # rank (only its acknowledgements are pending) is not timed out. Off (default):
+    # the timeout applies until the acknowledgements are drained.
+    SGLANG_PREFETCH_NO_TIMEOUT_AFTER_READS = EnvBool(False)
+    # Storage prefetch IO: N > 0 reads prefetches of at most N pages on a second IO
+    # thread per rank, with its own acknowledgement sync thread, Gloo group and
+    # queue, so a small prefetch does not wait behind a large one. 0 (default): one
+    # IO thread reads every prefetch in issue order.
+    SGLANG_PREFETCH_SMALL_LANE_PAGES = EnvInt(0)
     # kv-p2p owner side, scheduler thread: publish (D2H ack, prefetch commit)
     # and retire (host eviction / release) a node's pages in the servicer's
     # shadow index as one index range per node (one generation gather, one
@@ -482,6 +551,10 @@ class Envs:
     # other. Off: no deadline on the wire, no check.
     SGLANG_PEER_KV_LOOKUP_DEADLINE = EnvBool(False)
     SGLANG_PEER_KV_LOOKUP_DEADLINE_SLACK_S = EnvFloat(0.02)
+    # Seconds between NET_COUNTERS log lines of the host's TCP counters (/proc/net/snmp,
+    # /proc/net/netstat) and ENA allowance counters, written by TP rank 0's peer KV
+    # servicer; 0 (the default) logs none.
+    SGLANG_PEAR_NET_COUNTERS_S = EnvFloat(0.0)
     # F6 (owner side): a legacy
     # LOOKUP checks the lease byte budget before it pins, with its confirmed
     # pages x the smallest KV page bytes of an earlier grant, so a refusal no
@@ -582,6 +655,16 @@ class Envs:
     # Source IP for outgoing TCP IPC connects, so an allowlisting peer sees it.
     SGLANG_ZMQ_SOURCE_IP = EnvStr(None)
     SGLANG_USE_MESSAGE_QUEUE_BROADCASTER = EnvBool(True)
+    # Plain TP (no DP attention, no PP): the TP leader sends the requests it received in a
+    # scheduler pass to the other TP ranks through the TP group's shared-memory message queue
+    # (created with SGLANG_USE_MESSAGE_QUEUE_BROADCASTER) instead of gloo broadcasts of the size
+    # and the pickled payload. Default off: gloo.
+    SGLANG_SCHED_RECV_SHM_BROADCAST = EnvBool(False)
+    # Scheduler processes: synchronous MIN/MAX all-reduces of CPU integer tensors (at most 8192
+    # elements) go through memory shared by the ranks of their group instead of gloo, when the
+    # ranks are all on one x86-64 host; other all-reduces keep gloo
+    # (distributed/shm_cpu_all_reduce.py). Default off: gloo.
+    SGLANG_SHM_CPU_ALL_REDUCE = EnvBool(False)
     SGLANG_TCP_STORE_PORT = EnvInt(29600)
     # Base port hint for ephemeral sockets (ZMQ, SHM broadcaster, etc.).
     # When set, get_open_port() and shm_broadcast search upwards from this
@@ -696,6 +779,9 @@ class Envs:
     SGLANG_ENABLE_METRICS_DEVICE_TIMER = EnvBool(False)
     # Optional per-batch CUDA timing for --sched-trace-dir calibration runs.
     SGLANG_SCHED_TRACE_GPU_TIME = EnvBool(False)
+    # On: every attention-TP rank writes the --sched-trace-dir iteration trace, rank r > 0
+    # under <dir>/ranks/tp<r>/ (to compare the ranks' launches). Off (default): rank 0 only.
+    SGLANG_SCHED_TRACE_ALL_RANKS = EnvBool(False)
     # Trace the number of decode tokens retained after stopping for matching request IDs.
     SGLANG_SCHED_TRACE_RETAINED_RID_PREFIX = EnvStr("")
     # Overlap load-back M0: measurement only.
@@ -708,6 +794,10 @@ class Envs:
     # inside it, on every rank, at most LOG_PER_MIN lines per 60 s.
     SGLANG_SCHED_LAUNCH_GAP_LOG_MS = EnvFloat(30.0)
     SGLANG_SCHED_LAUNCH_GAP_LOG_PER_MIN = EnvInt(20)
+    # Diagnostics: above 0, a scheduler loop pass that lasts this many seconds logs the scheduler
+    # thread's Python stack (again each time it changes) and the innermost frame of every other
+    # thread, sampled every 0.25 s under the GIL (phase_timers.LoopStallSampler). 0 (default): off.
+    SGLANG_SCHED_STALL_TRACEBACK_S = EnvFloat(0.0)
     # GIL switch interval of every scheduler process (seconds; CPython default
     # 0.005): a thread waiting for the GIL forces a hand-off only after this
     # long. Unset: no change. Logged once per scheduler process.
@@ -1568,6 +1658,25 @@ class Envs:
     # prefetch or SGLANG_HICACHE_PREFETCH_NEXT_BATCH, and without
     # SGLANG_HICACHE_DECODE_CLEAR_CONSUMER (admit_after_launch.startup_refusal).
     SGLANG_SYMMETRIC_ADMIT_AFTER_LAUNCH = EnvBool(False)
+    # Symmetric P/D: after a local recompute admission of a retracted request
+    # fails, the next attempt waits until a request leaves the running batch, a
+    # request is retracted, or this many scheduler passes went by. Each attempt
+    # runs several TP votes, so a memory-blocked recompute otherwise costs those
+    # votes in every pass. 0 retries in every pass.
+    SGLANG_SYMMETRIC_RECOMPUTE_RETRY_PASSES = EnvInt(0)
+    # Symmetric P/D: the TP ranks' state votes (RankConsensus: import admission, decode
+    # capacity, READY/DONE agreement) go through a memory mapping shared by the ranks of the
+    # scheduler instead of its gloo group, when the ranks are all on one x86-64 host; otherwise
+    # the votes stay on gloo. Every scheduler pass runs several votes, and a gloo vote is a chain
+    # of TCP messages between the rank processes (disaggregation/symmetric/shm_consensus.py).
+    # Default off: gloo.
+    SGLANG_SYMMETRIC_SHM_CONSENSUS = EnvBool(False)
+    # Symmetric P/D: a request that a decode retraction sends back to local recompute recovers
+    # its prepared images' original pixels on a background thread instead of in the scheduler
+    # loop. The request waits outside the recompute registry until every TP rank has its
+    # images (one vote per scheduler pass); a failure on any rank aborts it on every rank, as
+    # before. Default off: the scheduler loop recovers the images before it goes on.
+    SGLANG_SYMMETRIC_ASYNC_IMAGE_RECOVERY = EnvBool(False)
     # A decode pass drops the HiCache load consumers that its batch object
     # still carries from the prefill pass that consumed them: an extend batch
     # adopted as the running batch keeps hicache_consumer_index (and
@@ -1720,8 +1829,9 @@ class Envs:
     # Each READ of an import fails with this probability, every attempt returning -2 without
     # moving data, so the import fails after its retries. 0 (default): no injected failures.
     SGLANG_TEST_PULL_READ_FAIL_RATE = EnvFloat(0.0)
-    # Diagnostics: every process that loads symmetric mode (the schedulers among them) writes all its
-    # Python threads' stacks to stderr on SIGUSR2. Off (default): SIGUSR2 keeps its default action.
+    # Diagnostics: on SIGUSR2, every process that loads symmetric mode (the schedulers among them)
+    # writes the stack of the interrupted thread to stderr at once, and the stacks of all its Python
+    # threads when its main thread next runs Python. Off (default): SIGUSR2 keeps its default action.
     SGLANG_FAULTHANDLER_SIGUSR2 = EnvBool(False)
     # Tests only: each READ is submitted without waiting with this probability and reported as
     # timed out (-1) with its in-flight batch as the transport fence, so the import is
@@ -2721,6 +2831,9 @@ class Envs:
     # On PEAR symmetric TP workers, fill imported prompt target+draft host KV
     # from the original prefill host. Off uses normal local write-through.
     SGLANG_PEAR_INPUT_HOST_MIRROR = EnvBool(False)
+    # With SGLANG_PEAR_INPUT_HOST_MIRROR: how many imports one D mirrors at once. An import
+    # that arrives while all are taken is written back by D's own D2H. Default 1.
+    SGLANG_PEAR_INPUT_HOST_MIRROR_JOBS = EnvInt(1)
     SGLANG_PEAR_GDN_PACKED_ROWS = EnvBool(False)
     # Sampled requests in tree mode draw every node's token with the position-keyed
     # exponential race (pear_keyed_sampler.py). Off: tree mode serves greedy requests only.
@@ -2764,6 +2877,16 @@ class Envs:
     # Multimodal processing
     # ===================================================================
     SGLANG_VLM_CACHE_SIZE_MB = EnvInt(100)
+    # Directory where a prefill worker keeps the original files of the images
+    # uploaded to it (one file per sha256), so a deferred-image recovery reads
+    # them on this host instead of fetching them from the frontend
+    # (/image). The tokenizer writes each uploaded image once; the scheduler
+    # reads it and writes what it had to fetch. Empty (the default): no files
+    # are kept and every recovery fetches from the frontend.
+    SGLANG_PEAR_IMAGE_CACHE_DIR = EnvStr("")
+    # Size bound of SGLANG_PEAR_IMAGE_CACHE_DIR in MiB; the least recently used
+    # files are removed beyond it.
+    SGLANG_PEAR_IMAGE_CACHE_MB = EnvInt(8192)
     SGLANG_IMAGE_MAX_PIXELS = EnvInt(16384 * 28 * 28)
     SGLANG_RESIZE_RESAMPLE = EnvStr("")
     SGLANG_MM_BUFFER_SIZE_MB = EnvInt(0)
@@ -2812,9 +2935,13 @@ class Envs:
     # interval and at each text's tail, evicted only with its KV; prefill
     # chunks cut at checkpoints. Off keeps the engine's own GDN caching.
     SGLANG_PEAR_GDN_CACHE = EnvBool(False)
-    # During a target KV DMA of at least this many MiB, publish PEAR's two
-    # acceptance tensors to pinned host memory using an independent SM kernel.
+    # During a target KV DMA of at least this many MiB, publish DFLASH's two
+    # acceptance tensors (tree or linear verify) to pinned host memory using an
+    # independent SM kernel.
     SGLANG_PEAR_EARLY_RESULT_D2H_MIN_MIB = EnvInt(0)
+    # With SGLANG_PEAR_EARLY_RESULT_D2H_MIN_MIB > 0: publish every DFLASH result
+    # through the SM kernel, also when no target KV DMA is running.
+    SGLANG_PEAR_EARLY_RESULT_ALWAYS = EnvBool(False)
     # Use a contiguous device checkpoint and the CUDA copy engine for GDN D2H.
     SGLANG_PEAR_GDN_STAGED_HOST_BACKUP = EnvBool(False)
     # Token interval of the kept GDN checkpoints.
